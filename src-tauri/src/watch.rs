@@ -36,8 +36,8 @@ use crate::types::Msg;
 
 /// 当前活跃 watcher 的内部状态。Drop 后 notify 回调会自然停。
 struct WatchState {
-    /// 让 watcher 活着 —— drop 后回调停。
-    _watcher: RecommendedWatcher,
+    /// 让 watcher 活着 —— drop 后回调停。远程轮询 watch 时是 None（没有 notify watcher）。
+    _watcher: Option<RecommendedWatcher>,
     /// 当前打开的目标文件。
     #[allow(dead_code)]
     path: PathBuf,
@@ -240,9 +240,105 @@ pub fn watch_session(app: AppHandle, agent: String, path: String) -> Result<(), 
     {
         let mut slot = state().lock().map_err(|e| e.to_string())?;
         *slot = Some(WatchState {
-            _watcher: watcher,
+            _watcher: Some(watcher),
             path: p,
             watch_roots,
+            agent,
+        });
+    }
+    Ok(())
+}
+
+/// 为远程主机启动轮询 tail。每 2s 重新 `read_session`，与上次 Msg 数对比后 emit 尾段。
+/// `host` 非空时由 lib.rs 转发到这里。
+pub fn watch_remote_session(
+    app: AppHandle,
+    host: String,
+    agent: String,
+    path: String,
+) -> Result<(), String> {
+    let src = crate::remote::resolve_source(Some(&host), &agent)?;
+
+    // 先建立 baseline
+    let initial = src.read_session(&path).unwrap_or_default();
+    {
+        let mut m = last_count_map().lock().map_err(|e| e.to_string())?;
+        m.insert(path.clone(), initial.len());
+    }
+
+    let app_handle = app.clone();
+    let path_for_cb = path.clone();
+    let agent_for_cb = agent.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(2000));
+        // 确认还是当前活跃的 watcher
+        let should_continue = {
+            let slot = match state().lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            matches!(
+                slot.as_ref(),
+                Some(active)
+                    if active.agent == agent_for_cb
+                        && active.path == Path::new(&path_for_cb)
+            )
+        };
+        if !should_continue {
+            return;
+        }
+
+        let msgs = match src.read_session(&path_for_cb) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let prev_count = {
+            let m = match last_count_map().lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            m.get(&path_for_cb).copied().unwrap_or(0)
+        };
+
+        if msgs.len() < prev_count {
+            // 文件被替换 → reset
+            let _ = app_handle.emit(
+                "session:reset",
+                PathPayload {
+                    path: path_for_cb.clone(),
+                },
+            );
+            if let Ok(mut m) = last_count_map().lock() {
+                m.insert(path_for_cb.clone(), msgs.len());
+            }
+            continue;
+        }
+
+        if msgs.len() == prev_count {
+            continue;
+        }
+
+        // 真有新增
+        let tail = msgs[prev_count..].to_vec();
+        let _ = app_handle.emit(
+            "session:append",
+            AppendPayload {
+                path: path_for_cb.clone(),
+                messages: tail,
+            },
+        );
+        if let Ok(mut m) = last_count_map().lock() {
+            m.insert(path_for_cb.clone(), msgs.len());
+        }
+    });
+
+    // 注册 watcher 状态（复用同一个 slot，不挂 notify watcher）
+    {
+        let mut slot = state().lock().map_err(|e| e.to_string())?;
+        *slot = Some(WatchState {
+            _watcher: None,
+            path: PathBuf::from(&path),
+            watch_roots: Vec::new(),
             agent,
         });
     }

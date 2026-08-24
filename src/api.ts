@@ -27,7 +27,10 @@ import type {
   GitDiffFile,
   GitRepositoryState,
   PiTreeNode,
+  Host,
+  HostConnectResult,
 } from './types'
+import { activeHostId } from './hostState'
 
 export interface BackgroundMedia {
   id: string
@@ -53,6 +56,7 @@ export const listProjects = (
     agent,
     includeCodexInternal: options.includeCodexInternal ?? false,
     includeCodexArchived: options.includeCodexArchived ?? false,
+    host: activeHostId.value,
   })
 
 /** 把原生窗口外观（标题栏 / 失焦红绿灯灰圈）钉到 App 主题。null = 跟随系统。 */
@@ -108,32 +112,33 @@ export const listSessions = (
     limit,
     includeCodexInternal: options.includeCodexInternal ?? false,
     includeCodexArchived: options.includeCodexArchived ?? false,
+    host: activeHostId.value,
   })
 
 export const readSession = (agent: Agent, path: string, leafId?: string) =>
-  invoke<Msg[]>('read_session', { agent, path, leafId })
+  invoke<Msg[]>('read_session', { agent, path, leafId, host: activeHostId.value })
 
 export const sessionTree = (agent: Agent, path: string) =>
-  invoke<PiTreeNode[]>('session_tree', { agent, path })
+  invoke<PiTreeNode[]>('session_tree', { agent, path, host: activeHostId.value })
 export const sessionExportJson = (agent: Agent, path: string, leafId?: string | null) =>
-  invoke<string>('session_export_json', { agent, path, leafId })
+  invoke<string>('session_export_json', { agent, path, leafId, host: activeHostId.value })
 
 /** 单个会话的 token 用量。
  *  后端按 (path, mtime) 缓存，重复调用不会重复扫描文件。 */
 export const sessionUsage = (agent: Agent, path: string) =>
-  invoke<UsageSummary>('session_usage', { agent, path })
+  invoke<UsageSummary>('session_usage', { agent, path, host: activeHostId.value })
 
 export const sessionLastPrompt = (agent: Agent, path: string) =>
-  invoke<string | null>('session_last_prompt', { agent, path })
+  invoke<string | null>('session_last_prompt', { agent, path, host: activeHostId.value })
 
 /** 续聊种子：会话最后一条 usage（≈当前上下文规模），区别于 sessionUsage 的累加。 */
 export const sessionContextUsage = (agent: Agent, path: string) =>
-  invoke<UsageSummary>('session_context_usage', { agent, path })
+  invoke<UsageSummary>('session_context_usage', { agent, path, host: activeHostId.value })
 
 /** 当前 agent 的统计概览。**兼容入口**，前端 stats 页面默认走 `startAgentStats` 流式
  *  接口；这里保留仅作老回退。 */
 export const agentStats = (agent: Agent) =>
-  invoke<AgentStats>('agent_stats', { agent })
+  invoke<AgentStats>('agent_stats', { agent, host: activeHostId.value })
 
 /** 流式启动一次统计扫描；函数立刻返回。Worker 通过 `stats://progress` / `stats://done` /
  *  `stats://error` 事件 emit 结果，前端用 `useStatsStream` 监听。
@@ -176,6 +181,7 @@ export const searchSessions = (
     requestId,
     projectKey,
     scope,
+    host: activeHostId.value,
   })
 
 /** 立刻取消任何正在跑的全局搜索 —— 仅 bump 后端的代际计数器。 */
@@ -189,7 +195,7 @@ export function nextSearchRequestId(): number {
 }
 
 export const renameSession = (agent: Agent, path: string, name: string) =>
-  invoke<void>('rename_session', { agent, path, name })
+  invoke<void>('rename_session', { agent, path, name, host: activeHostId.value })
 
 /** `/fork`：把 `sourceId` 会话克隆成全新独立 transcript（新 session id），打上 `title`，
  *  返回新 session id。`projectKey` = 项目目录名（ChatSession.projectKey）。 */
@@ -198,7 +204,7 @@ export const forkSession = (
   projectKey: string,
   sourceId: string,
   title: string,
-) => invoke<string>('fork_session', { agent, projectKey, sourceId, title })
+) => invoke<string>('fork_session', { agent, projectKey, sourceId, title, host: activeHostId.value })
 
 /** 复制 Claude transcript 中目标提问之前的部分，返回新的 session id。 */
 export const forkSessionBeforeUserTurn = (
@@ -213,6 +219,7 @@ export const forkSessionBeforeUserTurn = (
   sourceId,
   title,
   keepUserTurns,
+  host: activeHostId.value,
 })
 
 export const codexArchiveSession = (sessionId: string) =>
@@ -222,25 +229,25 @@ export const softDeleteSession = (
   agent: Agent,
   path: string,
   projectLabel: string,
-) => invoke<void>('soft_delete_session', { agent, path, projectLabel })
+) => invoke<void>('soft_delete_session', { agent, path, projectLabel, host: activeHostId.value })
 
 /** 永久删除一个会话文件（不进回收站、不可恢复）。仅供 worktree「全部删除」使用。 */
 export const hardDeleteSession = (agent: Agent, path: string) =>
-  invoke<void>('hard_delete_session', { agent, path })
+  invoke<void>('hard_delete_session', { agent, path, host: activeHostId.value })
 
 /** btw 侧聊关闭后清理 --fork-session 产生的会话文件。 */
 export const purgeBtwSession = (projectKey: string, sessionId: string) =>
   invoke<void>('purge_btw_session', { projectKey, sessionId })
 
-export const listTrash = () => invoke<TrashItem[]>('list_trash')
+export const listTrash = () => invoke<TrashItem[]>('list_trash', { host: activeHostId.value })
 
 export const restoreSession = (trashFile: string) =>
-  invoke<void>('restore_session', { trashFile })
+  invoke<void>('restore_session', { trashFile, host: activeHostId.value })
 
 export const permanentDeleteTrash = (trashFile: string) =>
-  invoke<void>('permanent_delete_trash', { trashFile })
+  invoke<void>('permanent_delete_trash', { trashFile, host: activeHostId.value })
 
-export const emptyTrash = () => invoke<void>('empty_trash')
+export const emptyTrash = () => invoke<void>('empty_trash', { host: activeHostId.value })
 
 export const revealInFinder = (path: string) =>
   invoke<void>('reveal_in_finder', { path })
@@ -271,7 +278,7 @@ export const writeBinaryFile = (path: string, base64: string) =>
 /** Live tail：让后端开始监听一个 JSONL 文件，新增片段会通过 `session:append` 事件
  *  推送过来。同一时刻只有一个 watcher —— 再调一次会自动替换前一个。 */
 export const watchSession = (agent: Agent, path: string) =>
-  invoke<void>('watch_session', { agent, path })
+  invoke<void>('watch_session', { agent, path, host: activeHostId.value })
 
 /** 关闭 Live tail。可重入 —— 没有活跃 watcher 也不会抛错。 */
 export const unwatchSession = () => invoke<void>('unwatch_session')
@@ -337,11 +344,11 @@ export const resumeSession = (
   path: string,
   extraArgs?: string,
   terminalApp?: string,
-) => invoke<void>('resume_session', { agent, sessionId, cwd, path, extraArgs: extraArgs || '', terminalApp: terminalApp || 'terminal' })
+) => invoke<void>('resume_session', { agent, sessionId, cwd, path, extraArgs: extraArgs || '', terminalApp: terminalApp || 'terminal', host: activeHostId.value })
 
 /** 在终端里为某个项目目录开一个全新会话（不带 --resume）。 */
 export const newSession = (agent: Agent, cwd: string, extraArgs?: string, terminalApp?: string) =>
-  invoke<void>('new_session', { agent, cwd, extraArgs: extraArgs || '', terminalApp: terminalApp || 'terminal' })
+  invoke<void>('new_session', { agent, cwd, extraArgs: extraArgs || '', terminalApp: terminalApp || 'terminal', host: activeHostId.value })
 
 /** 检测 macOS 上已安装的外部终端应用（iTerm2 / Ghostty / cmux）。 */
 export const detectTerminals = () => invoke<string[]>('detect_terminals')
@@ -370,6 +377,7 @@ export const ptySpawn = (
   extraArgs: extraArgs || '',
   colorScheme: colorScheme || 'light',
   useReclaude,
+  host: activeHostId.value,
 })
 
 /** 启动一个新会话的 PTY（不带 --resume）。 */
@@ -390,6 +398,7 @@ export const ptySpawnNew = (
     extraArgs: extraArgs || '',
     colorScheme: colorScheme || 'light',
     useReclaude,
+    host: activeHostId.value,
   })
 
 /** 启动一个纯 shell PTY（不跑任何 agent CLI）。 */
@@ -453,6 +462,7 @@ export const agentChatStart = (
     preloadMessages,
     title,
     ...(ephemeral === undefined ? {} : { ephemeral }),
+    host: activeHostId.value,
   })
 
 export const agentChatListRunning = () =>
@@ -658,3 +668,21 @@ export const upgradeAllClis = () =>
 
 export const diagnoseCli = (cliName: string) =>
   invoke<CliDiagnosisResult>('diagnose_cli', { cliName })
+
+// ---------- 远程主机（SSH） ----------
+
+/** 列出所有已配置的主机。 */
+export const hostList = () => invoke<Host[]>('host_list')
+
+/** 添加或更新一个主机；返回更新后的完整列表。 */
+export const hostSave = (host: Host) => invoke<Host[]>('host_save', { host })
+
+/** 删除一个主机（同时断开连接）；返回更新后的完整列表。 */
+export const hostRemove = (hostId: string) => invoke<Host[]>('host_remove', { hostId })
+
+/** 连接远程主机并探测：返回可用 agent 列表。无需部署任何 helper 二进制。 */
+export const hostConnect = (hostId: string) =>
+  invoke<HostConnectResult>('host_connect', { hostId })
+
+/** 断开远程主机连接（幂等）。 */
+export const hostDisconnect = (hostId: string) => invoke<void>('host_disconnect', { hostId })

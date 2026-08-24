@@ -74,7 +74,7 @@ fn vpath(id: &str) -> String {
     format!("{VPATH_PREFIX}{id}")
 }
 
-fn session_id_of(path: &str) -> Result<&str, String> {
+pub(crate) fn session_id_of(path: &str) -> Result<&str, String> {
     path.strip_prefix(VPATH_PREFIX)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Not an opencode session path: {path}"))
@@ -118,21 +118,51 @@ fn open_db_rw() -> Result<Connection, String> {
 /// 会话行 → SessionMeta 用的统一列清单（表别名固定为 s）。
 /// message_count 只数用户消息（与 agy 的 USER_INPUT 口径一致）；
 /// size 用 part 数据长度近似（没有文件可 stat）。
-const SESSION_COLS: &str = "s.id, s.slug, s.title, s.directory, s.time_created, s.time_updated, s.time_archived, \
-     (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id AND json_extract(m.data, '$.role') = 'user'), \
-     (SELECT COALESCE(SUM(LENGTH(p2.data)), 0) FROM part p2 WHERE p2.session_id = s.id)";
+/// 每列带 `AS` 别名：本地 `row_to_meta` 按位置取，远程 sqlite3 `-json` 按键取。
+pub(crate) const SESSION_COLS: &str = "s.id AS id, s.slug AS slug, s.title AS title, s.directory AS directory, \
+     s.time_created AS time_created, s.time_updated AS time_updated, s.time_archived AS time_archived, \
+     (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id AND json_extract(m.data, '$.role') = 'user') AS message_count, \
+     (SELECT COALESCE(SUM(LENGTH(p2.data)), 0) FROM part p2 WHERE p2.session_id = s.id) AS size";
 
-fn row_to_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
-    let id: String = r.get(0)?;
-    let slug: String = r.get(1)?;
-    let title: String = r.get(2)?;
-    let dir: String = r.get(3)?;
-    let created: i64 = r.get(4)?;
-    let updated: i64 = r.get(5)?;
-    let archived: Option<i64> = r.get(6)?;
-    let msg_count: i64 = r.get(7)?;
-    let size: i64 = r.get(8)?;
-    Ok(SessionMeta {
+/// list_projects 的远程/本地共用 SQL（无参数）。
+pub(crate) const LIST_PROJECTS_SQL: &str = "SELECT p.id, p.worktree, COUNT(s.id), COALESCE(MAX(s.time_updated), p.time_updated) \
+     FROM project p \
+     LEFT JOIN session s \
+       ON s.project_id = p.id \
+      AND s.parent_id IS NULL \
+      AND (1 OR s.time_archived IS NULL) \
+     GROUP BY p.id";
+
+/// 读会话所需的 message / part 行查询（base，无 WHERE —— 调用方按参数追加）。
+pub(crate) const READ_MESSAGES_SQL_BASE: &str =
+    "SELECT id, data, time_created FROM message";
+pub(crate) const READ_PARTS_SQL_BASE: &str =
+    "SELECT message_id, data FROM part";
+
+/// 单会话用量查询（base，无 WHERE —— 调用方按参数追加）。
+pub(crate) const USAGE_SQL_BASE: &str = "SELECT tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write \
+     FROM session";
+
+/// 末尾上下文用量查询（base，无 WHERE —— 调用方按参数追加）。
+pub(crate) const CONTEXT_USAGE_SQL_BASE: &str = "SELECT data FROM message";
+
+/// 最后一条用户消息文本查询（base，无 WHERE —— 调用方按参数追加）。
+pub(crate) const LAST_USER_TEXT_SQL_BASE: &str = "SELECT p.data FROM part p \
+     JOIN message m ON p.message_id = m.id";
+
+/// 从一组列值构造 SessionMeta —— 本地（rusqlite row）与远程（sqlite3 结果）共用。
+pub(crate) fn session_meta_from_cols(
+    id: String,
+    slug: String,
+    title: String,
+    dir: String,
+    created: i64,
+    updated: i64,
+    archived: Option<i64>,
+    msg_count: i64,
+    size: i64,
+) -> SessionMeta {
+    SessionMeta {
         path: vpath(&id),
         file_name: id.clone(),
         id,
@@ -150,7 +180,21 @@ fn row_to_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
         codex_app_first_page_position: 0,
         codex_internal: false,
         codex_archived: archived.is_some(),
-    })
+    }
+}
+
+fn row_to_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
+    Ok(session_meta_from_cols(
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+    ))
 }
 
 fn ms_to_iso(ms: i64) -> Option<String> {
@@ -163,7 +207,7 @@ fn ms_to_iso(ms: i64) -> Option<String> {
 // ── token / usage 映射 ──
 
 /// message 信封里的 tokens{} → UsageSummary。字段缺失记 0。
-fn usage_from_tokens(t: &Value) -> UsageSummary {
+pub(crate) fn usage_from_tokens(t: &Value) -> UsageSummary {
     let g = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
     let gc = |k: &str| {
         t.get("cache")
@@ -667,12 +711,12 @@ fn load_messages(conn: &Connection, sid: &str) -> Result<Vec<(String, Value, i64
 
 /// `<system-reminder>` 开头的 text part 是 opencode IDE 自动注入的系统上下文
 /// （如"用户打开了某文件"），不是用户手敲的——拆成独立的系统 Msg。
-fn is_injected_context_text(text: &str) -> bool {
+pub(crate) fn is_injected_context_text(text: &str) -> bool {
     let t = text.trim_start();
     (t.len() > 500 && t.starts_with("# ")) || t.starts_with("Called the Read tool")
 }
 
-fn is_system_text(text: &str) -> bool {
+pub(crate) fn is_system_text(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("<system-reminder>") || t.starts_with("<system_reminder>")
 }
@@ -782,8 +826,18 @@ fn strip_at_file_refs(text: &str) -> String {
 }
 
 fn read(conn: &Connection, sid: &str) -> Result<Vec<Msg>, String> {
-    let mut parts = load_parts(conn, sid)?;
+    let parts = load_parts(conn, sid)?;
     let messages = load_messages(conn, sid)?;
+    read_from_data(messages, parts)
+}
+
+/// 从已加载的 message / part 数据组装 Msg[]。**不依赖 rusqlite** —— 本地从
+/// `open_db()` 查、远程从 sqlite3 CLI 结果解析后，都喂给这一个函数，保证
+/// 本地与远程渲染完全一致。
+pub(crate) fn read_from_data(
+    messages: Vec<(String, Value, i64)>,
+    mut parts: HashMap<String, Vec<Value>>,
+) -> Result<Vec<Msg>, String> {
     let mut msgs: Vec<Msg> = Vec::new();
     for (mid, env, t_col) in messages {
         let role = env

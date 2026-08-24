@@ -175,7 +175,7 @@ pub struct ChatQuestionRequest {
     pub keep_after_turn: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInfo {
     /// 项目标识：Claude 为目录名，Codex 为 cwd 路径。
@@ -196,7 +196,7 @@ pub struct ProjectInfo {
     pub worktree_name: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMeta {
     pub id: String,
@@ -222,7 +222,7 @@ pub struct SessionMeta {
     pub codex_archived: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPage {
     /// 该项目会话总数（用于前端判断是否还有下一页）。
@@ -326,7 +326,7 @@ pub struct Msg {
     pub meta_kind: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashItem {
     pub trash_file: String,
@@ -344,7 +344,7 @@ pub struct TrashItem {
 /// 全局搜索的命中条目 —— 包含足以「打开这条会话 + 滚到那条消息」的所有上下文。
 /// `matched_field` 是字符串而非枚举，方便前端按 i18n key 直接拼一行说明。
 /// `snippet` 是命中文本周围一小段（约 120 字符）；前端再按关键词高亮。
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     /// 命中所属项目，给前端「先 selectProject 再 openSession」的跳转用。
@@ -369,7 +369,7 @@ pub struct SearchHit {
 
 /// Pi v3 transcript tree node. The viewer keeps this flat shape so callers can
 /// cheaply build either a branch picker or a full tree view without reparsing JSONL.
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PiTreeNode {
     pub id: String,
@@ -393,7 +393,7 @@ pub struct PiTreeNode {
 ///     `cache_creation_1h_input_tokens` **不** 进 total，因为它已经被 `cache_creation_input_tokens` 包含。
 ///
 /// 任一字段缺失（agent 没记 / 该轮没产生）记 0，结构永远完整，不出 Optional。
-#[derive(Serialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummary {
     pub input_tokens: u64,
@@ -434,7 +434,7 @@ impl UsageSummary {
 // 数据量不大（一个用户最多大概几千个会话），一次性 IPC 传过去比前端逐项 fetch 划算。
 
 /// 某个项目（dirName 级别）的统计聚合：会话数、消息数、token 用量、cost、最后活跃时间。
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectStats {
     pub dir_name: String,
@@ -449,7 +449,7 @@ pub struct ProjectStats {
 
 /// 某一天（UTC YYYY-MM-DD）的活动量。前端按这串数据画热图 + 时间线图。
 /// 用 UTC 是为了不引 chrono 维护本地时区；对国内用户最多差 8h，可接受。
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyActivity {
     pub date: String,
@@ -461,7 +461,7 @@ pub struct DailyActivity {
 }
 
 /// Top Sessions 排行里的一条 —— 一次"贵会话"。
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStat {
     /// 该会话所属 agent（"claude" / "codex"），跨 agent 聚合时区分用。
@@ -477,7 +477,7 @@ pub struct SessionStat {
 }
 
 /// By Model 排行里的一条 —— 按模型聚合的 cost / 调用次数 / cache 命中率。
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelStat {
     /// 模型原始名（前端用 short_name 做展示，也保留这个用于 tooltip）。
@@ -495,7 +495,7 @@ pub struct ModelStat {
 }
 
 /// By Tool / By Shell / By MCP 通用条目：name + calls。
-#[derive(Serialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct NamedCount {
     pub name: String,
@@ -503,7 +503,7 @@ pub struct NamedCount {
 }
 
 /// By Activity 一行：分类 + 调用次数 + 成本。
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityStat {
     /// 分类 key —— 跟 stats.activity.* 翻译对齐。
@@ -527,7 +527,7 @@ pub enum TimeRange {
 /// 流式统计的完整结果。整个 agent 的统计概览：顶层标量 + 各排行 + 日活时间线。
 ///
 /// `cost_usd` 用 USD 计；前端按需展示美元。`days_active` = UTC 日历日。
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStats {
     /// "all" / "claude" / "codex"。前端按这值给小标题。
@@ -631,6 +631,14 @@ pub struct TrayStats {
     pub total_month_cost: f64,
     pub total_month_unpriced_calls: u64,
     pub total_month_estimated_calls: u64,
+}
+
+/// 远程主机连接结果。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct HostConnectResult {
+    pub version: String,
+    pub agents: Vec<String>,
 }
 
 // ---- CLI 环境检测 ----

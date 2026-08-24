@@ -996,6 +996,51 @@ body.is-sidebar-resizing {
   padding: 8px 12px 8px;
 }
 
+/* ---------- Host switch (remote SSH) ---------- */
+.host-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.host-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-dim);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  max-width: 100%;
+}
+.host-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.host-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.host-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.host-btn.active {
+  background: var(--surface-active);
+  color: var(--text);
+  border-color: var(--border);
+}
+.host-btn-add {
+  margin-left: auto;
+  padding: 3px;
+}
+
 /* ---------- Agent switch (segmented control) ---------- */
 .agent-switch {
   display: flex;

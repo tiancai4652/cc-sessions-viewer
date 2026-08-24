@@ -19,6 +19,7 @@ describe('api wrappers', () => {
       agent: 'claude',
       includeCodexInternal: false,
       includeCodexArchived: false,
+      host: null,
     })
   })
 
@@ -31,6 +32,7 @@ describe('api wrappers', () => {
       limit: 20,
       includeCodexInternal: false,
       includeCodexArchived: false,
+      host: null,
     })
   })
 
@@ -39,6 +41,7 @@ describe('api wrappers', () => {
     expect(invoke).toHaveBeenCalledWith('read_session', {
       agent: 'claude',
       path: '/p/s.jsonl',
+      host: null,
     })
   })
 
@@ -47,12 +50,13 @@ describe('api wrappers', () => {
     expect(invoke).toHaveBeenCalledWith('session_usage', {
       agent: 'codex',
       path: '/p/s.jsonl',
+      host: null,
     })
   })
 
   it('agentStats → agent_stats', () => {
     api.agentStats('claude')
-    expect(invoke).toHaveBeenCalledWith('agent_stats', { agent: 'claude' })
+    expect(invoke).toHaveBeenCalledWith('agent_stats', { agent: 'claude', host: null })
   })
 
   it('startAgentStats → start_agent_stats with scope/range/requestId', () => {
@@ -88,6 +92,7 @@ describe('api wrappers', () => {
       agent: 'claude',
       path: '/p/s.jsonl',
       name: 'New name',
+      host: null,
     })
   })
 
@@ -97,18 +102,20 @@ describe('api wrappers', () => {
       agent: 'codex',
       path: '/p/s.jsonl',
       projectLabel: 'My Project',
+      host: null,
     })
   })
 
   it('listTrash → list_trash with no args', () => {
     api.listTrash()
-    expect(invoke).toHaveBeenCalledWith('list_trash')
+    expect(invoke).toHaveBeenCalledWith('list_trash', { host: null })
   })
 
   it('restoreSession → restore_session', () => {
     api.restoreSession('trash-1.jsonl')
     expect(invoke).toHaveBeenCalledWith('restore_session', {
       trashFile: 'trash-1.jsonl',
+      host: null,
     })
   })
 
@@ -116,12 +123,13 @@ describe('api wrappers', () => {
     api.permanentDeleteTrash('trash-1.jsonl')
     expect(invoke).toHaveBeenCalledWith('permanent_delete_trash', {
       trashFile: 'trash-1.jsonl',
+      host: null,
     })
   })
 
   it('emptyTrash → empty_trash', () => {
     api.emptyTrash()
-    expect(invoke).toHaveBeenCalledWith('empty_trash')
+    expect(invoke).toHaveBeenCalledWith('empty_trash', { host: null })
   })
 
   it('revealInFinder → reveal_in_finder', () => {
@@ -146,6 +154,7 @@ describe('api wrappers', () => {
       path: '/p/s.jsonl',
       extraArgs: '',
       terminalApp: 'terminal',
+      host: null,
     })
   })
 
@@ -154,6 +163,7 @@ describe('api wrappers', () => {
     expect(invoke).toHaveBeenCalledWith('watch_session', {
       agent: 'claude',
       path: '/p/s.jsonl',
+      host: null,
     })
   })
 

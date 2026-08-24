@@ -13,7 +13,7 @@
 // an external consumer of the lib crate) can call into the dedup pipeline
 // directly. Everything else stays crate-private.
 mod agent_chat;
-mod agent_command;
+pub mod agent_command;
 pub mod agents;
 mod background_media;
 mod bookmarks;
@@ -26,17 +26,18 @@ mod menu;
 mod panic_log;
 mod process_tree;
 mod pty;
+pub mod remote;
 mod runtime;
 pub mod stats;
-mod trash;
+pub mod trash;
 #[cfg(target_os = "macos")]
 mod tray;
 #[cfg(target_os = "windows")]
 mod tray_windows;
 mod turn;
-mod types;
+pub mod types;
 mod usage_api;
-mod util;
+pub mod util;
 mod watch;
 mod worktrees;
 
@@ -63,9 +64,17 @@ fn list_projects(
     agent: String,
     include_codex_internal: bool,
     include_codex_archived: bool,
+    host: Option<String>,
 ) -> Result<Vec<ProjectInfo>, String> {
-    let mut out =
-        agents::source(&agent)?.list_projects(include_codex_internal, include_codex_archived)?;
+    let is_remote = host.as_deref().map(|h| !h.is_empty()).unwrap_or(false);
+    let mut out = remote::resolve_source(host.as_deref(), &agent)?.list_projects(
+        include_codex_internal,
+        include_codex_archived,
+    )?;
+    // 书签 / worktree 是本机磁盘概念，远程主机跳过。
+    if is_remote {
+        return Ok(out);
+    }
     let bm = bookmarks::load(&agent);
     for bp in bm {
         if out.iter().any(|p| p.display_path == bp) {
@@ -195,19 +204,24 @@ fn list_sessions(
     limit: usize,
     include_codex_internal: bool,
     include_codex_archived: bool,
+    host: Option<String>,
 ) -> Result<SessionPage, String> {
-    if let Some(bm_path) = project_key.strip_prefix("bookmark:") {
-        return bookmarks::list_sessions_in_dir(bm_path, offset, limit);
+    // 书签 / 合成 worktree key 是本机概念，远程主机没有。
+    let is_remote = host.as_deref().map(|h| !h.is_empty()).unwrap_or(false);
+    if !is_remote {
+        if let Some(bm_path) = project_key.strip_prefix("bookmark:") {
+            return bookmarks::list_sessions_in_dir(bm_path, offset, limit);
+        }
+        // 零会话 worktree 及合成父项目的 key —— 自身无 transcript，返回空页。worktree 跑过会话后
+        // 会以普通项目 key 出现（display_path 命中），不再走这里。
+        if project_key.starts_with("worktree:") || project_key.starts_with("worktree-root:") {
+            return Ok(SessionPage {
+                total: 0,
+                sessions: vec![],
+            });
+        }
     }
-    // 零会话 worktree 及合成父项目的 key —— 自身无 transcript，返回空页。worktree 跑过会话后
-    // 会以普通项目 key 出现（display_path 命中），不再走这里。
-    if project_key.starts_with("worktree:") || project_key.starts_with("worktree-root:") {
-        return Ok(SessionPage {
-            total: 0,
-            sessions: vec![],
-        });
-    }
-    agents::source(&agent)?.list_sessions(
+    remote::resolve_source(host.as_deref(), &agent)?.list_sessions(
         &project_key,
         offset,
         limit,
@@ -217,18 +231,32 @@ fn list_sessions(
 }
 
 #[tauri::command]
-fn read_session(agent: String, path: String, leaf_id: Option<String>) -> Result<Vec<Msg>, String> {
-    agents::source(&agent)?.read_session_at(&path, leaf_id.as_deref())
+fn read_session(
+    agent: String,
+    path: String,
+    leaf_id: Option<String>,
+    host: Option<String>,
+) -> Result<Vec<Msg>, String> {
+    remote::resolve_source(host.as_deref(), &agent)?.read_session_at(&path, leaf_id.as_deref())
 }
 
 #[tauri::command]
-fn session_tree(agent: String, path: String) -> Result<Vec<PiTreeNode>, String> {
-    agents::source(&agent)?.session_tree(&path)
+fn session_tree(
+    agent: String,
+    path: String,
+    host: Option<String>,
+) -> Result<Vec<PiTreeNode>, String> {
+    remote::resolve_source(host.as_deref(), &agent)?.session_tree(&path)
 }
 
 #[tauri::command]
-fn session_export_json(agent: String, path: String, leaf_id: Option<String>) -> Result<String, String> {
-    agents::source(&agent)?.session_export_json(&path, leaf_id.as_deref())
+fn session_export_json(
+    agent: String,
+    path: String,
+    leaf_id: Option<String>,
+    host: Option<String>,
+) -> Result<String, String> {
+    remote::resolve_source(host.as_deref(), &agent)?.session_export_json(&path, leaf_id.as_deref())
 }
 
 #[tauri::command]
@@ -256,7 +284,16 @@ fn codex_archive_session(session_id: String) -> Result<(), String> {
 /// 同一时刻只允许一个 watch；再次调用会替换上一个 watcher。
 /// 文件不存在返回 Err，前端可以静默降级（仅一次性读取）。
 #[tauri::command]
-fn watch_session(app: tauri::AppHandle, agent: String, path: String) -> Result<(), String> {
+fn watch_session(
+    app: tauri::AppHandle,
+    agent: String,
+    path: String,
+    host: Option<String>,
+) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return watch::watch_remote_session(app, host_id.clone(), agent, path);
+    }
     watch::watch_session(app, agent, path)
 }
 
@@ -547,22 +584,26 @@ model = "provider-level"
 /// 单个会话的 token 用量汇总（按 path + mtime 缓存）。
 /// 前端 ChatTopbar / SessionsView 卡片懒加载这条。
 #[tauri::command]
-fn session_usage(agent: String, path: String) -> Result<UsageSummary, String> {
-    let src = agents::source(&agent)?;
+fn session_usage(agent: String, path: String, host: Option<String>) -> Result<UsageSummary, String> {
+    let src = remote::resolve_source(host.as_deref(), &agent)?;
+    // 远程主机不走本地缓存（helper 进程有自己的 USAGE_CACHE）。
+    if host.as_deref().map(|h| !h.is_empty()).unwrap_or(false) {
+        return src.usage_summary(&path);
+    }
     agents::session_usage(&*src, &path)
 }
 
 /// 「当前上下文」用量 —— 取会话最后一条 usage（≈末尾上下文规模），而非全程累加。
 /// 续聊（resume）时前端拿它给上下文进度角标做种子，否则刚切过去会显示 0% 与 TUI 不符。
 #[tauri::command]
-fn session_context_usage(agent: String, path: String) -> Result<UsageSummary, String> {
-    let src = agents::source(&agent)?;
+fn session_context_usage(agent: String, path: String, host: Option<String>) -> Result<UsageSummary, String> {
+    let src = remote::resolve_source(host.as_deref(), &agent)?;
     src.context_usage(&path)
 }
 
 #[tauri::command]
-fn session_last_prompt(agent: String, path: String) -> Result<Option<String>, String> {
-    let src = agents::source(&agent)?;
+fn session_last_prompt(agent: String, path: String, host: Option<String>) -> Result<Option<String>, String> {
+    let src = remote::resolve_source(host.as_deref(), &agent)?;
     src.last_prompt(&path)
 }
 
@@ -570,7 +611,11 @@ fn session_last_prompt(agent: String, path: String) -> Result<Option<String>, St
 /// **保留作兼容入口** —— 旧版同步路径仍然可用，但内容比 start_agent_stats 简化（没有
 /// cost / by_model / by_tool 等）。前端默认走流式接口，这里只作兜底。
 #[tauri::command]
-fn agent_stats(agent: String) -> Result<AgentStats, String> {
+fn agent_stats(agent: String, host: Option<String>) -> Result<AgentStats, String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(_host_id) = &host {
+        return Err("远程主机暂不支持统计（请切回本机查看）".to_string());
+    }
     let src = agents::source(&agent)?;
     agents::agent_stats(&*src, &agent)
 }
@@ -608,7 +653,28 @@ async fn search_sessions(
     request_id: u64,
     project_key: Option<String>,
     scope: Option<String>,
+    host: Option<String>,
 ) -> Result<Vec<SearchHit>, String> {
+    let host = host.filter(|h| !h.is_empty());
+    // 远程主机：搜索在远端 helper 里同步执行（用远端 CPU 并行扫），返回命中即可；
+    // 取消语义由前端 reqSeq 守卫兜底（一次只能有一个在途搜索）。
+    if let Some(host_id) = host {
+        let agent = agent.clone();
+        let query = query.clone();
+        let project_key = project_key.clone();
+        let scope = scope.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            remote::remote_search(
+                &host_id,
+                &agent,
+                &query,
+                project_key.as_deref(),
+                scope.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("search task panicked: {e}"))?;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         SEARCH_GEN.store(request_id, std::sync::atomic::Ordering::SeqCst);
         let src = agents::source(&agent)?;
@@ -639,9 +705,9 @@ fn cancel_search() {
 /// 后续扫描时取最后一条 `custom-title` / `thread_name_updated` 作为标题。
 /// 各 agent 还可能写额外的旁路文件（codex 会同步更新 session_index.jsonl / state_<N>.sqlite）。
 #[tauri::command]
-fn rename_session(agent: String, path: String, name: String) -> Result<(), String> {
+fn rename_session(agent: String, path: String, name: String, host: Option<String>) -> Result<(), String> {
     let fp = PathBuf::from(&path);
-    let src = agents::source(&agent)?;
+    let src = remote::resolve_source(host.as_deref(), &agent)?;
     // 路径合法性由 agent 自查：文件型 = 存在且 .jsonl；opencode = opencode:// 虚拟路径。
     src.validate_session_path(&fp)?;
     src.rename_session(&fp, &name)
@@ -656,6 +722,7 @@ fn fork_session(
     project_key: String,
     source_id: String,
     title: String,
+    host: Option<String>,
 ) -> Result<String, String> {
     if source_id.is_empty()
         || !source_id
@@ -664,7 +731,7 @@ fn fork_session(
     {
         return Err("Invalid session ID".to_string());
     }
-    agents::source(&agent)?.fork_session(&project_key, &source_id, &title)
+    remote::resolve_source(host.as_deref(), &agent)?.fork_session(&project_key, &source_id, &title)
 }
 
 /// 取消后编辑原提问：只复制目标用户提问之前的 Claude transcript。
@@ -675,6 +742,7 @@ fn fork_session_before_user_turn(
     source_id: String,
     title: String,
     keep_user_turns: usize,
+    host: Option<String>,
 ) -> Result<String, String> {
     if source_id.is_empty()
         || !source_id
@@ -683,7 +751,7 @@ fn fork_session_before_user_turn(
     {
         return Err("Invalid session ID".to_string());
     }
-    agents::source(&agent)?.fork_session_before_user_turn(
+    remote::resolve_source(host.as_deref(), &agent)?.fork_session_before_user_turn(
         &project_key,
         &source_id,
         &title,
@@ -692,7 +760,16 @@ fn fork_session_before_user_turn(
 }
 
 #[tauri::command]
-fn soft_delete_session(agent: String, path: String, project_label: String) -> Result<(), String> {
+fn soft_delete_session(
+    agent: String,
+    path: String,
+    project_label: String,
+    host: Option<String>,
+) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_trash_exec(host_id, "soft_delete", &path, "");
+    }
     trash::soft_delete(&agent, &path, &project_label)
 }
 
@@ -700,8 +777,8 @@ fn soft_delete_session(agent: String, path: String, project_label: String) -> Re
 /// 删除单个 JSONL；目录型 agent（Grok）删除整个 session 目录。具体边界和路径校验由
 /// SessionSource 负责，避免通用命令误把 updates.jsonl 当成完整 Grok 会话。
 #[tauri::command]
-fn hard_delete_session(agent: String, path: String) -> Result<(), String> {
-    let src = agents::source(&agent)?;
+fn hard_delete_session(agent: String, path: String, host: Option<String>) -> Result<(), String> {
+    let src = remote::resolve_source(host.as_deref(), &agent)?;
     let fp = PathBuf::from(&path);
     src.hard_delete_session(&fp)
 }
@@ -756,22 +833,39 @@ fn cleanup_worktree_project_dirs(worktree_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_trash() -> Result<Vec<TrashItem>, String> {
+fn list_trash(host: Option<String>) -> Result<Vec<TrashItem>, String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_trash_list(host_id);
+    }
     trash::list()
 }
 
 #[tauri::command]
-fn restore_session(trash_file: String) -> Result<(), String> {
+fn restore_session(trash_file: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        // 恢复：shell 版会读取远程 meta 文件获取原路径
+        return remote::remote_trash_exec(host_id, "restore", &trash_file, "");
+    }
     trash::restore(&trash_file)
 }
 
 #[tauri::command]
-fn permanent_delete_trash(trash_file: String) -> Result<(), String> {
+fn permanent_delete_trash(trash_file: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_trash_exec(host_id, "permanent_delete", &trash_file, "");
+    }
     trash::permanent_delete(&trash_file)
 }
 
 #[tauri::command]
-fn empty_trash() -> Result<(), String> {
+fn empty_trash(host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_trash_exec(host_id, "empty", "", "");
+    }
     trash::empty()
 }
 
@@ -791,16 +885,50 @@ fn pty_spawn(
     extra_args: String,
     color_scheme: Option<String>,
     use_reclaude: Option<bool>,
+    host: Option<String>,
 ) -> Result<u64, String> {
-    if !Path::new(&cwd).is_dir() {
-        return Err("Project directory no longer exists".to_string());
-    }
     if session_id.is_empty()
         || !session_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("Invalid session ID".to_string());
+    }
+    let host = host.filter(|h| !h.is_empty());
+    // 远程：校验远端 cwd → 本地拼 resume CLI → 本地 PTY 起 ssh。
+    if let Some(host_id) = &host {
+        if !remote::remote_check_dir(host_id, &cwd)? {
+            return Err("Project directory no longer exists".to_string());
+        }
+        let source = agents::source(&agent)?;
+        let cli = source
+            .resume_command(&session_id, &path)
+            .with_extra_args(&extra_args)
+            .to_posix_shell();
+        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let target = remote::host_target(host_id)?;
+        let command = AgentCommand::new("ssh")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg(&target)
+            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
+        // 本地 PTY 在用户 home 下启动 ssh；cd 已进远端 shell 命令。
+        let local_cwd = crate::util::home().to_string_lossy().into_owned();
+        return pty::spawn(
+            app,
+            local_cwd,
+            command,
+            pty::PtySpawnOptions {
+                cols,
+                rows,
+                color_scheme: color_scheme.as_deref(),
+                use_reclaude: false,
+                session: None,
+            },
+        );
+    }
+    if !Path::new(&cwd).is_dir() {
+        return Err("Project directory no longer exists".to_string());
     }
     let source = agents::source(&agent)?;
     if agent == "pi" {
@@ -835,7 +963,40 @@ fn pty_spawn_new(
     extra_args: String,
     color_scheme: Option<String>,
     use_reclaude: Option<bool>,
+    host: Option<String>,
 ) -> Result<u64, String> {
+    let host = host.filter(|h| !h.is_empty());
+    // 远程：校验远端 cwd → 本地拼 new-session CLI → 本地 PTY 起 ssh。
+    if let Some(host_id) = &host {
+        if !remote::remote_check_dir(host_id, &cwd)? {
+            return Err("Project directory no longer exists".to_string());
+        }
+        let source = agents::source(&agent)?;
+        let cli = source
+            .new_session_command()
+            .with_extra_args(&extra_args)
+            .to_posix_shell();
+        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let target = remote::host_target(host_id)?;
+        let command = AgentCommand::new("ssh")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg(&target)
+            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
+        let local_cwd = crate::util::home().to_string_lossy().into_owned();
+        return pty::spawn(
+            app,
+            local_cwd,
+            command,
+            pty::PtySpawnOptions {
+                cols,
+                rows,
+                color_scheme: color_scheme.as_deref(),
+                use_reclaude: false,
+                session: None,
+            },
+        );
+    }
     if !Path::new(&cwd).is_dir() {
         return Err("Project directory no longer exists".to_string());
     }
@@ -890,6 +1051,7 @@ fn cleanup_runtime_children_impl() {
     runtime::begin_shutdown();
     agent_chat::stop_all();
     pty::kill_all();
+    remote::disconnect_all();
 }
 
 /// 在线更新重启前由前端显式调用；正常退出另由 RunEvent::ExitRequested 兜底。
@@ -956,6 +1118,7 @@ async fn agent_chat_start(
     preload_messages: Option<Vec<crate::types::Msg>>,
     title: Option<String>,
     ephemeral: Option<bool>,
+    host: Option<String>,
 ) -> Result<crate::types::ChatStartInfo, String> {
     if !Path::new(&cwd).is_dir() {
         return Err("Project directory no longer exists".to_string());
@@ -986,7 +1149,7 @@ async fn agent_chat_start(
         }
     }
     // 进程模型在 start 移走 agent 之前算（前端据此决定切设置走 restart 还是下轮 flag）。
-    let process_model = agents::source(&agent)?
+    let process_model = crate::remote::resolve_source(host.as_deref(), &agent)?
         .chat_process_model()
         .as_str()
         .to_string();
@@ -1008,6 +1171,7 @@ async fn agent_chat_start(
             use_reclaude.unwrap_or(false),
             preload_messages,
             title,
+            host,
         )
     })
     .await
@@ -1164,10 +1328,8 @@ fn resume_session(
     path: String,
     extra_args: String,
     terminal_app: String,
+    host: Option<String>,
 ) -> Result<(), String> {
-    if !Path::new(&cwd).is_dir() {
-        return Err("Project directory no longer exists".to_string());
-    }
     // id 校验：Claude/Codex 为 UUID
     if session_id.is_empty()
         || !session_id
@@ -1175,6 +1337,32 @@ fn resume_session(
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("Invalid session ID".to_string());
+    }
+    let host = host.filter(|h| !h.is_empty());
+    // 远程：校验远端 cwd → 本地拼 ssh 命令 → 本地终端里起 ssh。
+    if let Some(host_id) = &host {
+        if !remote::remote_check_dir(host_id, &cwd)? {
+            return Err("Project directory no longer exists".to_string());
+        }
+        let source = agents::source(&agent)?;
+        let cli = source
+            .resume_command(&session_id, &path)
+            .with_extra_args(&extra_args)
+            .to_posix_shell();
+        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let target = remote::host_target(host_id)?;
+        let command = AgentCommand::new("ssh")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg(&target)
+            .arg("sh")
+            .arg("-lc")
+            .arg(&remote_cmd);
+        let local_cwd = crate::util::home().to_string_lossy().into_owned();
+        return spawn_terminal(&command, &local_cwd, &terminal_app);
+    }
+    if !Path::new(&cwd).is_dir() {
+        return Err("Project directory no longer exists".to_string());
     }
     let source = agents::source(&agent)?;
     if agent == "pi" {
@@ -1194,7 +1382,30 @@ fn new_session(
     cwd: String,
     extra_args: String,
     terminal_app: String,
+    host: Option<String>,
 ) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        if !remote::remote_check_dir(host_id, &cwd)? {
+            return Err("Project directory no longer exists".to_string());
+        }
+        let source = agents::source(&agent)?;
+        let cli = source
+            .new_session_command()
+            .with_extra_args(&extra_args)
+            .to_posix_shell();
+        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let target = remote::host_target(host_id)?;
+        let command = AgentCommand::new("ssh")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg(&target)
+            .arg("sh")
+            .arg("-lc")
+            .arg(&remote_cmd);
+        let local_cwd = crate::util::home().to_string_lossy().into_owned();
+        return spawn_terminal(&command, &local_cwd, &terminal_app);
+    }
     if !Path::new(&cwd).is_dir() {
         return Err("Project directory no longer exists".to_string());
     }
@@ -2406,6 +2617,11 @@ pub fn run() {
             read_session,
             session_tree,
             session_export_json,
+            remote::host_list,
+            remote::host_save,
+            remote::host_remove,
+            remote::host_connect,
+            remote::host_disconnect,
             watch_session,
             unwatch_session,
             check_watched_session,

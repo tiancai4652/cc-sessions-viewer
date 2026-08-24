@@ -5,6 +5,7 @@ import { agentLabel, agentSupports } from './agentMeta'
 import * as api from './api'
 import { shortName } from './format'
 import { t } from './i18n'
+import { activeHostId, setActiveHost, refreshHosts } from './hostState'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   resetSettings,
@@ -70,6 +71,7 @@ import type { SearchHit } from './types'
 import ChatSidePanel from './components/ChatSidePanel.vue'
 import CodexSidePanel from './components/CodexSidePanel.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import HostManagerModal from './modals/HostManagerModal.vue'
 import { IconSearch } from './components/icons'
 import WindowsTitlebar, { type WindowMenuGroup } from './components/WindowsTitlebar.vue'
 import ChatTopbar from './components/topbar/ChatTopbar.vue'
@@ -209,6 +211,7 @@ const showStats = ref(false)
 const showExportHistory = ref(false)
 const showPricing = ref(false)
 const showSettings = ref(false)
+const showHosts = ref(false)
 const settingsTab = ref<'general' | 'theme' | 'advanced' | 'hooks' | 'pet' | 'cli' | 'shortcuts' | 'updates'>()
 const sidebarOpen = ref(true)
 const refreshing = ref(false)
@@ -1612,6 +1615,29 @@ function switchAgent(a: Agent) {
       sessionTotal.value = 0
     }
   })
+}
+
+/** 切换数据源（本机 ↔ 远程主机）。切过去后清空主区状态，重新拉项目。 */
+async function switchHost(id: string | null) {
+  if (activeHostId.value === id) return
+  // 离开当前数据源前，记住停在哪个项目 + 活跃 tab（按 host+agent 记，别串台）。
+  rememberActiveNav()
+  if (activeHostId.value) lastDirByAgent.set(agent.value, activeDir.value)
+  const ok = await setActiveHost(id)
+  if (!ok && id !== null) {
+    notify(t('host.error.connect', { err: t('host.needDeploy') }), true)
+    return
+  }
+  activeDir.value = null
+  sessions.value = []
+  setActiveViewTab(null)
+  showTrash.value = false
+  showExportHistory.value = false
+  showPricing.value = false
+  setActiveTui(null)
+  closeAllSideChats()
+  closeAllCodexSideChats()
+  await loadProjects()
 }
 
 async function selectProject(dir: string, opts: { activateTerminal?: boolean } = {}) {
@@ -3698,6 +3724,7 @@ watch(
 )
 
 onMounted(() => {
+  refreshHosts()
   if (consumeEnabledAgentsTrimmedNotice()) notify(t('toast.agentsTrimmed'))
   // 恢复上次退出时的侧栏导航状态
   const nav = loadSavedNav()
@@ -4462,6 +4489,8 @@ provide<PaneActions>(PaneActionsKey, {
       @add-bookmark="addBookmark"
       @batch-delete="batchDeleteProjects"
       @reorder-projects="setProjectOrder"
+      @switch-host="switchHost"
+      @open-hosts="showHosts = true"
       ref="sidebarRef"
     />
     <div
@@ -4576,6 +4605,14 @@ provide<PaneActions>(PaneActionsKey, {
         @notify="notify"
       />
     </Transition>
+
+    <!-- 远程主机管理 -->
+    <HostManagerModal
+      v-if="showHosts"
+      :show="showHosts"
+      @close="showHosts = false"
+      @switch-host="switchHost"
+    />
 
     <!-- 重命名会话 -->
     <RenameModal

@@ -1,5 +1,25 @@
 export type Agent = 'claude' | 'codex' | 'agy' | 'opencode' | 'grok' | 'kimicode' | 'pi'
 
+/** 远程主机记录（与 Rust 端 Host 同形，hosts.json 持久化）。 */
+export interface Host {
+  id: string
+  name: string
+  /** 主机分组（自由字符串，Sidebar 按此折叠展示）。 */
+  group: string
+  /** ssh 目标：别名 / user@host / host（走系统 ssh config）。 */
+  sshTarget: string
+  port?: number | null
+  /** 连接时探测到的远程可用 agent 列表。 */
+  agents: string[]
+  lastSeen: number
+}
+
+/** host_connect 的返回：连接状态 + 可用 agent。 */
+export interface HostConnectResult {
+  version: string
+  agents: string[]
+}
+
 export interface ProjectInfo {
   dirName: string
   displayPath: string

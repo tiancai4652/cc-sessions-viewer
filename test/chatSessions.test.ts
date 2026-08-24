@@ -152,6 +152,7 @@ describe('chatSessions Claude API-key compatibility', () => {
       effort: undefined,
       fork: undefined,
       useReclaude: false,
+      host: null,
     })
     expect(session.chatId).toBe(8)
     expect(session.status).toBe('running')

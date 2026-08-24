@@ -541,13 +541,20 @@ pub fn start(
     use_reclaude: bool,
     preload_messages: Option<Vec<crate::types::Msg>>,
     title: Option<String>,
+    host: Option<String>,
 ) -> Result<u64, String> {
-    if !std::path::Path::new(&cwd).is_dir() {
+    let host = host.filter(|h| !h.is_empty());
+    // 远程主机：cwd 校验走 RPC check_dir。
+    if let Some(ref host_id) = host {
+        if !crate::remote::remote_check_dir(host_id, &cwd)? {
+            return Err("项目目录已不存在，无法启动聊天".into());
+        }
+    } else if !std::path::Path::new(&cwd).is_dir() {
         return Err("项目目录已不存在，无法启动聊天".into());
     }
     // reclaude 只适用于 Claude CLI；其他 agent（Codex 等）直接运行自己的 CLI。
-    let use_reclaude = use_reclaude && agent == "claude";
-    let source = agents::source(&agent)?;
+    let use_reclaude = use_reclaude && agent == "claude" && host.is_none();
+    let source = crate::remote::resolve_source(host.as_deref(), &agent)?;
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let session_lease = if !fork {
         session_id
@@ -579,6 +586,12 @@ pub fn start(
         session_lease: Mutex::new(session_lease),
     });
 
+    let spawn_cwd = if host.is_some() {
+        crate::util::home().to_string_lossy().into_owned()
+    } else {
+        cwd.clone()
+    };
+
     match source.chat_process_model() {
         ChatProcessModel::LongLivedStdin => {
             let command = source
@@ -591,7 +604,7 @@ pub fn start(
                 )
                 .ok_or_else(|| format!("{agent} 暂不支持 GUI 聊天模式"))?;
 
-            let mut cmd = build_piped_command(&cwd, &command, use_reclaude, true);
+            let mut cmd = build_piped_command(&spawn_cwd, &command, use_reclaude, true);
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
