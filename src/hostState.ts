@@ -25,26 +25,26 @@ export async function refreshHosts(): Promise<void> {
   }
 }
 
-/** 切换到某台主机（null = 本机）。返回该主机的连接结果（如已连接）。 */
-export async function setActiveHost(id: string | null): Promise<boolean> {
+/** 切换到某台主机（null = 本机）。成功返回 null，失败返回错误信息。 */
+export async function setActiveHost(id: string | null): Promise<string | null> {
   if (id === null) {
     activeHostId.value = null
     activeHost.value = null
-    return true
+    return null
   }
   const h = hosts.value.find((x) => x.id === id)
-  if (!h) return false
+  if (!h) return 'Host not found'
   // 未连接则先连接（ping + 发现 agent）。
   if (!activeHost.value || activeHost.value.id !== id) {
     try {
       const result = await api.hostConnect(id)
       activeHost.value = { ...h, agents: result.agents }
-    } catch {
-      return false
+    } catch (e) {
+      return String(e)
     }
   }
   activeHostId.value = id
-  return true
+  return null
 }
 
 /** 断开当前主机（回到本机）。 */

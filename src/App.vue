@@ -1623,9 +1623,9 @@ async function switchHost(id: string | null) {
   // 离开当前数据源前，记住停在哪个项目 + 活跃 tab（按 host+agent 记，别串台）。
   rememberActiveNav()
   if (activeHostId.value) lastDirByAgent.set(agent.value, activeDir.value)
-  const ok = await setActiveHost(id)
-  if (!ok && id !== null) {
-    notify(t('host.error.connect', { err: t('host.needDeploy') }), true)
+  const err = await setActiveHost(id)
+  if (err && id !== null) {
+    notify(t('host.error.connect', { err }), true)
     return
   }
   activeDir.value = null
