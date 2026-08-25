@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Agent, ProjectInfo } from '../types'
 import { shortName } from '../format'
 import { t } from '../i18n'
-import { IconDownload, IconRefresh, IconSettings, IconClose, IconCheck, IconTrash, IconSelect, IconGitBranch, agentIcons } from './icons'
+import { IconDownload, IconRefresh, IconSettings, IconClose, IconCheck, IconTrash, IconSelect, IconGitBranch, IconMonitor, agentIcons } from './icons'
 import { latestVersion, updateAvailable } from '../updateCheck'
 import { visibleAgents } from '../settings'
 import { agentLabel } from '../agentMeta'
@@ -466,41 +466,6 @@ defineExpose({ exitSelect })
           <span v-if="!switcherIconsOnly">{{ agentLabel(a) }}</span>
         </button>
       </div>
-      <div class="host-switch">
-        <button
-          class="host-btn"
-          :class="{ active: !activeHostId }"
-          v-tooltip="t('host.local')"
-          @click="emit('switch-host', null)"
-        >
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">
-            <path d="M2 3.75A1.75 1.75 0 0 1 3.75 2h8.5A1.75 1.75 0 0 1 14 3.75v8.5A1.75 1.75 0 0 1 12.25 14h-8.5A1.75 1.75 0 0 1 2 12.25v-8.5Zm1.75-.25a.25.25 0 0 0-.25.25v8.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-8.5a.25.25 0 0 0-.25-.25h-8.5Z"/>
-            <path d="M5 5h6v1.5H5V5Zm0 3h6v1.5H5V8Z"/>
-          </svg>
-          <span>{{ t('host.local') }}</span>
-        </button>
-        <template v-for="h in hosts" :key="h.id">
-          <button
-            class="host-btn"
-            :class="{ active: activeHostId === h.id }"
-            v-tooltip="h.sshTarget"
-            @click="emit('switch-host', h.id)"
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">
-              <path d="M8 1a4 4 0 0 0-4 4c0 2 1 3 1 3l1.5 1.5.5 4.5h2l.5-4.5L11 8s1-1 1-3a4 4 0 0 0-4-4Z"/>
-              <path d="M8 6a1 1 0 1 0 0-2a1 1 0 0 0 0 2Z"/>
-            </svg>
-            <span>{{ h.name }}</span>
-          </button>
-        </template>
-        <button
-          class="host-btn host-btn-add"
-          v-tooltip="t('host.manage')"
-          @click="emit('open-hosts')"
-        >
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z"/></svg>
-        </button>
-      </div>
       <div class="sidebar-sub">
         <template v-if="selecting">
           <span class="sidebar-sub-label">{{ t('sidebar.selectedCount', { n: selectedDirs.size }) }}</span>
@@ -640,6 +605,13 @@ defineExpose({ exitSelect })
     </div>
 
     <div class="sidebar-footer">
+      <button
+        class="trash-tab"
+        v-tooltip="t('host.manage')"
+        @click="emit('open-hosts')"
+      >
+        <IconMonitor />
+      </button>
       <button
         class="trash-tab"
         :class="{ 'has-update': updateAvailable }"
