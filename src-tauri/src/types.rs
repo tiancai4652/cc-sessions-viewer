@@ -17,6 +17,14 @@ use serde::{Deserialize, Serialize};
 /// GUI chat `/` 浮层里的一条可用项 —— 命令（自定义 / 插件）或技能。`name` 是不含前导 `/`
 /// 的调用 token（命令命名空间名 `git:commit` / 技能名 `animejs`），选中后按 `/<name>` 透传给
 /// CLI（CLI 自己展开）。**不含 TUI 内置指令**（headless 不展开、会报「not available」）。
+/// 远程目录浏览的一项（服务器文件夹选择器用）。
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SlashCommand {

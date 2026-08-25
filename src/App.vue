@@ -5,7 +5,7 @@ import { agentLabel, agentSupports } from './agentMeta'
 import * as api from './api'
 import { shortName } from './format'
 import { t } from './i18n'
-import { activeHostId, setActiveHost, refreshHosts } from './hostState'
+import { activeHostId, setActiveHost, refreshHosts, setHostForAgent, hostForAgent } from './hostState'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   resetSettings,
@@ -92,7 +92,7 @@ const ExportHistoryView = defineAsyncComponent(() => import('./views/ExportHisto
 const PricingView = defineAsyncComponent(() => import('./views/PricingView.vue'))
 import ProjectContextMenu from './modals/ProjectContextMenu.vue'
 import WorktreeModal from './modals/WorktreeModal.vue'
-import PathPromptModal from './modals/PathPromptModal.vue'
+import RemoteFolderPickerModal from './modals/RemoteFolderPickerModal.vue'
 import {
   clearPendingLiveNotification,
   enqueueLiveNotification,
@@ -794,7 +794,6 @@ const pathPromptModal = ref(false)
 function openWorktreeModal(p: ProjectInfo) {
   worktreeModal.value = { show: true, projectPath: p.displayPath, value: '' }
 }
-
 async function confirmCreateWorktree() {
   const m = worktreeModal.value
   if (!m.show || creatingWorktree.value) return
@@ -1601,7 +1600,15 @@ function switchAgent(a: Agent) {
   // 离开当前 agent 前，记下它停在哪个项目 + 该项目活跃的 tab，切回来好原样恢复。
   rememberActiveNav()
   lastDirByAgent.set(agent.value, activeDir.value)
+  // 记住当前 agent 所在的主机，再切回目标 agent 记忆的主机。
+  setHostForAgent(agent.value, activeHostId.value)
   agent.value = a
+  const targetHost = hostForAgent(a)
+  if (targetHost !== activeHostId.value) {
+    void setActiveHost(targetHost).then((err) => {
+      if (err && targetHost !== null) notify(t('host.error.connect', { err }), true)
+    })
+  }
   activeDir.value = null
   sessions.value = []
   setActiveViewTab(null)
@@ -1641,6 +1648,8 @@ async function switchHost(id: string | null) {
     notify(t('host.error.connect', { err }), true)
     return
   }
+  // 按当前 agent 记住主机选择。
+  setHostForAgent(agent.value, id)
   activeDir.value = null
   sessions.value = []
   setActiveViewTab(null)
@@ -4670,7 +4679,7 @@ provide<PaneActions>(PaneActionsKey, {
       @cancel="worktreeModal.show = false"
     />
 
-    <PathPromptModal
+    <RemoteFolderPickerModal
       :show="pathPromptModal"
       @confirm="onPathPromptConfirm"
       @cancel="pathPromptModal = false"

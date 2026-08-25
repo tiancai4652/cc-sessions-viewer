@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 
 use crate::agent_command::AgentCommand;
 use crate::types::{
-    AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, Msg, PiTreeNode, ProjectInfo, SearchHit, SessionPage,
-    TrashItem, TrayStats, UsageSummary,
+    AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, Msg, PiTreeNode, ProjectInfo, RemoteDirEntry,
+    SearchHit, SessionPage, TrashItem, TrayStats, UsageSummary,
 };
 #[allow(unused_imports)]
 use tauri::{Emitter, Manager};
@@ -1889,6 +1889,12 @@ fn remove_bookmark(agent: String, path: String, host: Option<String>) -> Result<
     }
 }
 
+/// 列出远程目录内容（服务器文件夹浏览器用）。
+#[tauri::command]
+fn remote_list_dir(host: String, path: String) -> Result<Vec<RemoteDirEntry>, String> {
+    remote::remote_list_dir(&host, &path)
+}
+
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -2749,6 +2755,7 @@ pub fn run() {
             remote::host_remove,
             remote::host_connect,
             remote::host_disconnect,
+            remote_list_dir,
             watch_session,
             unwatch_session,
             check_watched_session,

@@ -29,6 +29,7 @@ import type {
   PiTreeNode,
   Host,
   HostConnectResult,
+  RemoteDirEntry,
 } from './types'
 import { activeHostId } from './hostState'
 
@@ -84,6 +85,10 @@ export const addBookmark = (agent: Agent, path: string) =>
 
 export const removeBookmark = (agent: Agent, path: string) =>
   invoke<void>('remove_bookmark', { agent, path, host: activeHostId.value })
+
+/** 列出远程目录内容（服务器文件夹浏览器用）。 */
+export const remoteListDir = (path: string) =>
+  invoke<RemoteDirEntry[]>('remote_list_dir', { host: activeHostId.value, path })
 
 /** 在 `projectPath` 下新建 git worktree（同名新分支），落到
  *  `<projectPath>/.claude/worktrees/<name>`。返回新 worktree 的绝对路径。 */

@@ -20,6 +20,12 @@ export interface HostConnectResult {
   agents: string[]
 }
 
+/** 远程目录浏览的一项（服务器文件夹选择器用）。 */
+export interface RemoteDirEntry {
+  name: string
+  isDir: boolean
+}
+
 export interface ProjectInfo {
   dirName: string
   displayPath: string

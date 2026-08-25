@@ -417,6 +417,22 @@ defineExpose({ exitSelect })
     class="sidebar"
   >
     <div class="sidebar-top">
+      <div
+        v-if="allAgentOptions.length > 1"
+        class="agent-switch"
+        :class="{ 'icons-only': switcherIconsOnly }"
+      >
+        <button
+          v-for="a in allAgentOptions"
+          :key="a"
+          :class="{ active: agent === a }"
+          v-tooltip="switcherIconsOnly ? agentLabel(a) : ''"
+          @click="emit('switch-agent', a)"
+        >
+          <component :is="agentIcons[a]" />
+          <span v-if="!switcherIconsOnly">{{ agentLabel(a) }}</span>
+        </button>
+      </div>
       <div class="host-switch">
         <button
           class="host-btn"
@@ -450,22 +466,6 @@ defineExpose({ exitSelect })
           @click="emit('open-hosts')"
         >
           <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z"/></svg>
-        </button>
-      </div>
-      <div
-        v-if="allAgentOptions.length > 1"
-        class="agent-switch"
-        :class="{ 'icons-only': switcherIconsOnly }"
-      >
-        <button
-          v-for="a in allAgentOptions"
-          :key="a"
-          :class="{ active: agent === a }"
-          v-tooltip="switcherIconsOnly ? agentLabel(a) : ''"
-          @click="emit('switch-agent', a)"
-        >
-          <component :is="agentIcons[a]" />
-          <span v-if="!switcherIconsOnly">{{ agentLabel(a) }}</span>
         </button>
       </div>
       <div class="sidebar-sub">

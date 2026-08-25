@@ -554,6 +554,28 @@ fn connected_client(host_id: &str) -> Result<Arc<ssh::SshClient>, String> {
         .ok_or_else(|| format!("主机 {host_id} 未连接"))
 }
 
+/// 远程目录内容（子目录 + 文件），用于服务器文件夹浏览器。
+pub fn remote_list_dir(host_id: &str, path: &str) -> Result<Vec<crate::types::RemoteDirEntry>, String> {
+    let conn = connected_client(host_id)?;
+    let pq = shell_quote(path);
+    let out = conn.run(&format!("ls -1ap {pq} 2>/dev/null"))?;
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "." || line == ".." {
+            continue;
+        }
+        let is_dir = line.ends_with('/');
+        let name = line.trim_end_matches('/').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        entries.push(crate::types::RemoteDirEntry { name, is_dir });
+    }
+    entries.sort_by_key(|e| !e.is_dir);
+    Ok(entries)
+}
+
 /// 远程目录下的 JSONL 会话统计（count, last_mtime_ms）。书签目录用。
 pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), String> {
     let conn = connected_client(host_id)?;

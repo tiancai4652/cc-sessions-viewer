@@ -1,5 +1,5 @@
 import { ref, shallowRef } from 'vue'
-import type { Host } from './types'
+import type { Agent, Host } from './types'
 import * as api from './api'
 
 /**
@@ -7,8 +7,23 @@ import * as api from './api'
  *
  * `activeHostId` 为当前选中的主机 id（null = 本机）。api.ts 的会话命令会
  * 自动读取它并透传给后端 —— 现有调用点（App.vue 等）零改动，切主机即切换数据源。
+ *
+ * 主机选择按 agent 记忆：切换 agent 时自动切回该 agent 上次所在的主机，
+ * 这样本机任务和服务器任务可以并存（比如 codex 在本机、opencode 在服务器），
+ * 来回切 agent 不丢各自上下文。
  */
 export const activeHostId = ref<string | null>(null)
+
+/** 每个 agent 记忆的主机选择（agent → hostId | null）。 */
+const hostByAgent = new Map<Agent, string | null>()
+
+export function setHostForAgent(agent: Agent, hostId: string | null): void {
+  hostByAgent.set(agent, hostId)
+}
+
+export function hostForAgent(agent: Agent): string | null {
+  return hostByAgent.get(agent) ?? null
+}
 
 /** 已配置的主机列表（hosts.json 全量）。 */
 export const hosts = shallowRef<Host[]>([])
