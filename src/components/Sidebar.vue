@@ -91,6 +91,25 @@ type SidebarEntry =
 
 const collapsedWorktrees = ref(new Set<string>())
 
+/** 收起的 host 分组（key = hostId，本机用 'local'）。 */
+const collapsedHosts = ref(new Set<string>())
+
+function hostGroupKey(hostId?: string | null): string {
+  return hostId ?? 'local'
+}
+
+function toggleHostCollapse(hostId?: string | null) {
+  const key = hostGroupKey(hostId)
+  const next = new Set(collapsedHosts.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  collapsedHosts.value = next
+}
+
+function hostCollapsed(hostId?: string | null): boolean {
+  return collapsedHosts.value.has(hostGroupKey(hostId))
+}
+
 function toggleWorktreeCollapse(parentDir: string) {
   const next = new Set(collapsedWorktrees.value)
   if (next.has(parentDir)) next.delete(parentDir)
@@ -135,15 +154,22 @@ const groupedEntries = computed<SidebarEntry[]>(() => {
 })
 
 /** 带主机分组头的展示列表（本机 / 每台服务器之间插入小节标题）。 */
-const displayEntries = computed<{ entry?: SidebarEntry; header?: string; key: string }[]>(() => {
-  const out: { entry?: SidebarEntry; header?: string; key: string }[] = []
+const displayEntries = computed<{ entry?: SidebarEntry; header?: string; headerHost?: string | null; collapsed?: boolean; key: string }[]>(() => {
+  const out: { entry?: SidebarEntry; header?: string; headerHost?: string | null; collapsed?: boolean; key: string }[] = []
   let lastHost: string | null = null
   for (const entry of groupedEntries.value) {
     const h = entry.project.hostId ?? null
     if (h !== lastHost || out.length === 0) {
-      out.push({ header: hostLabel(h), key: `hdr:${h ?? 'local'}` })
+      out.push({
+        header: hostLabel(h),
+        headerHost: h,
+        collapsed: hostCollapsed(h),
+        key: `hdr:${h ?? 'local'}`,
+      })
       lastHost = h
     }
+    // 已收起的 host 分组不渲染其下项目。
+    if (hostCollapsed(h)) continue
     out.push({ entry, key: `${h ?? 'local'}:${entry.project.dirName}` })
   }
   return out
@@ -534,7 +560,16 @@ defineExpose({ exitSelect })
 
     <div class="proj-list">
       <template v-for="item in displayEntries" :key="item.key">
-        <div v-if="item.header" class="proj-group-label">{{ item.header }}</div>
+        <div v-if="item.header" class="proj-group-label" @click="toggleHostCollapse(item.headerHost)">
+          <svg
+            class="proj-group-chevron"
+            :class="{ collapsed: item.collapsed }"
+            viewBox="0 0 16 16" width="12" height="12" fill="currentColor"
+          >
+            <path d="M5.5 3.5L10.5 8 5.5 12.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          {{ item.header }}
+        </div>
         <template v-else>
         <div
           v-if="item.entry"

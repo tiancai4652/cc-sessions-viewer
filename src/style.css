@@ -1216,6 +1216,9 @@ body.is-sidebar-resizing {
   padding: 6px 8px;
 }
 .proj-group-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   font-weight: 600;
   color: var(--text-mute);
@@ -1223,6 +1226,17 @@ body.is-sidebar-resizing {
   letter-spacing: 0.04em;
   padding: 10px 8px 4px;
   user-select: none;
+  cursor: pointer;
+}
+.proj-group-label:hover {
+  color: var(--text-dim);
+}
+.proj-group-chevron {
+  flex-shrink: 0;
+  transition: transform 0.12s;
+}
+.proj-group-chevron.collapsed {
+  transform: rotate(-90deg);
 }
 .proj-item {
   position: relative;
