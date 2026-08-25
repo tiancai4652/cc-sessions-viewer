@@ -26,7 +26,7 @@ function blankHost(): Host {
     name: '',
     group: '',
     sshTarget: '',
-    port: 22,
+    port: null,
     agents: [],
     lastSeen: 0,
   }
@@ -52,7 +52,7 @@ function startAdd() {
 }
 
 function startEdit(h: Host) {
-  editing.value = { ...h, port: h.port ?? 22 }
+  editing.value = { ...h, port: h.port ?? null }
   isNew.value = false
   error.value = ''
   okMsg.value = ''
