@@ -1519,6 +1519,13 @@ async function addBookmarkByPath(path: string) {
 }
 
 async function addBookmark() {
+  // 远程主机没有本机文件夹选择器 —— 让用户输入服务器上的绝对路径。
+  if (activeHostId.value) {
+    const path = window.prompt(t('sidebar.addFolderRemoteHint'))
+    if (!path) return
+    await addBookmarkByPath(path.trim())
+    return
+  }
   const { open } = await import('@tauri-apps/plugin-dialog')
   const selected = await open({ directory: true, multiple: false })
   if (!selected) return

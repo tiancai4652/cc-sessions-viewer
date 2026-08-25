@@ -480,6 +480,107 @@ pub fn remote_check_dir(host_id: &str, path: &str) -> Result<bool, String> {
     Ok(out.trim() == "ok")
 }
 
+fn connected_client(host_id: &str) -> Result<Arc<ssh::SshClient>, String> {
+    connections()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(host_id)
+        .cloned()
+        .ok_or_else(|| format!("主机 {host_id} 未连接"))
+}
+
+/// 远程目录下的 JSONL 会话统计（count, last_mtime_ms）。书签目录用。
+pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), String> {
+    let conn = connected_client(host_id)?;
+    let pq = shell_quote(path);
+    let out = conn.run(&format!("find {pq} -maxdepth 4 -name '*.jsonl' 2>/dev/null"))?;
+    let mut count = 0usize;
+    let mut last = 0u64;
+    for f in out.lines() {
+        let f = f.trim();
+        if f.is_empty() {
+            continue;
+        }
+        count += 1;
+        let fq = shell_quote(f);
+        let mt = conn
+            .run(&format!("stat -c '%Y' {fq} 2>/dev/null || stat -f '%m' {fq} 2>/dev/null"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if mt > last {
+            last = mt;
+        }
+    }
+    Ok((count, last * 1000))
+}
+
+/// 远程书签目录下的会话列表（`bookmark:<path>` key 用），按 mtime 倒序分页。
+pub fn remote_list_sessions_in_dir(
+    host_id: &str,
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<crate::types::SessionPage, String> {
+    let conn = connected_client(host_id)?;
+    let pq = shell_quote(path);
+    let out = conn.run(&format!("find {pq} -maxdepth 4 -name '*.jsonl' 2>/dev/null"))?;
+    let mut files: Vec<(String, u64, u64)> = Vec::new(); // (path, mtime_ms, size)
+    for f in out.lines() {
+        let f = f.trim();
+        if f.is_empty() {
+            continue;
+        }
+        let fq = shell_quote(f);
+        let stat = conn
+            .run(&format!("stat -c '%Y\\t%s' {fq} 2>/dev/null || stat -f '%m\\t%z' {fq} 2>/dev/null"))
+            .unwrap_or_default();
+        let sp: Vec<&str> = stat.trim().split('\t').collect();
+        let mt = sp
+            .first()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1000;
+        let size = sp.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        files.push((f.to_string(), mt, size));
+    }
+    files.sort_by_key(|b| std::cmp::Reverse(b.1));
+    let total = files.len();
+    let page = files
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(fp, mt, size)| {
+            let file_name = fp
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let id = file_name.trim_end_matches(".jsonl").to_string();
+            crate::types::SessionMeta {
+                id,
+                file_name: file_name.clone(),
+                path: fp,
+                title: file_name.trim_end_matches(".jsonl").to_string(),
+                cwd: Some(path.to_string()),
+                created: None,
+                modified: mt,
+                size,
+                message_count: 0,
+                pi_branch_count: None,
+                pi_entry_count: None,
+                codex_app_list_rank: None,
+                codex_app_list_scanned: 0,
+                codex_app_first_page_size: 0,
+                codex_app_first_page_position: 0,
+                codex_internal: false,
+                codex_archived: false,
+            }
+        })
+        .collect();
+    Ok(crate::types::SessionPage { total, sessions: page })
+}
+
 /// POSIX shell 单引号转义。
 pub fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))

@@ -46,6 +46,7 @@ export default {
   'sidebar.toggle': '收起 / 展开侧栏',
   'sidebar.refresh': '刷新',
   'sidebar.addFolder': '添加文件夹',
+  'sidebar.addFolderRemoteHint': '输入服务器上的文件夹绝对路径（如 /app/project）：',
   'sidebar.stats': '统计概览',
   'sidebar.history': '导出历史',
   'sidebar.more': '更多',

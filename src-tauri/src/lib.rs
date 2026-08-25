@@ -71,8 +71,32 @@ fn list_projects(
         include_codex_internal,
         include_codex_archived,
     )?;
-    // 书签 / worktree 是本机磁盘概念，远程主机跳过。
+    // 远程主机：书签是服务器路径（host+agent 级），合并进项目列表。
     if is_remote {
+        let host_id = host.as_deref().unwrap_or("");
+        for bp in bookmarks::remote_load(host_id, &agent) {
+            if let Some(project) = out
+                .iter_mut()
+                .find(|p| project_paths_equal(&p.display_path, &bp))
+            {
+                project.bookmarked = true;
+                continue;
+            }
+            let (count, last) = match remote::remote_dir_stats(host_id, &bp) {
+                Ok(v) => v,
+                Err(_) => (0, 0),
+            };
+            out.push(ProjectInfo {
+                dir_name: format!("bookmark:{}", bp),
+                display_path: bp,
+                session_count: count,
+                last_modified: last,
+                exists: true,
+                bookmarked: true,
+                parent_dir_name: None,
+                worktree_name: None,
+            });
+        }
         return Ok(out);
     }
     let bm = bookmarks::load(&agent);
@@ -267,20 +291,24 @@ fn list_sessions(
     include_codex_archived: bool,
     host: Option<String>,
 ) -> Result<SessionPage, String> {
-    // 书签 / 合成 worktree key 是本机概念，远程主机没有。
+    // 书签 / 合成 worktree key 是本机概念。
     let is_remote = host.as_deref().map(|h| !h.is_empty()).unwrap_or(false);
-    if !is_remote {
+    if let Some(host_id) = host.as_deref().filter(|h| !h.is_empty()) {
+        // 远程书签：bookmark:<服务器路径>
         if let Some(bm_path) = project_key.strip_prefix("bookmark:") {
-            return bookmarks::list_sessions_in_dir(bm_path, offset, limit);
+            return remote::remote_list_sessions_in_dir(host_id, bm_path, offset, limit);
         }
-        // 零会话 worktree 及合成父项目的 key —— 自身无 transcript，返回空页。worktree 跑过会话后
-        // 会以普通项目 key 出现（display_path 命中），不再走这里。
-        if project_key.starts_with("worktree:") || project_key.starts_with("worktree-root:") {
-            return Ok(SessionPage {
-                total: 0,
-                sessions: vec![],
-            });
-        }
+    } else if let Some(bm_path) = project_key.strip_prefix("bookmark:") {
+        return bookmarks::list_sessions_in_dir(bm_path, offset, limit);
+    }
+    // 零会话 worktree 及合成父项目的 key —— 自身无 transcript，返回空页。worktree 跑过会话后
+    // 会以普通项目 key 出现（display_path 命中），不再走这里。
+    if !is_remote && (project_key.starts_with("worktree:") || project_key.starts_with("worktree-root:"))
+    {
+        return Ok(SessionPage {
+            total: 0,
+            sessions: vec![],
+        });
     }
     remote::resolve_source(host.as_deref(), &agent)?.list_sessions(
         &project_key,
@@ -1835,7 +1863,14 @@ fn detect_terminals() -> Vec<String> {
 }
 
 #[tauri::command]
-fn add_bookmark(agent: String, path: String) -> Result<(), String> {
+fn add_bookmark(agent: String, path: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        if !remote::remote_check_dir(host_id, &path)? {
+            return Err("Directory does not exist on remote".to_string());
+        }
+        return bookmarks::remote_add(host_id, &agent, &path);
+    }
     if !Path::new(&path).is_dir() {
         return Err("Directory does not exist".to_string());
     }
@@ -1843,8 +1878,13 @@ fn add_bookmark(agent: String, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn remove_bookmark(agent: String, path: String) -> Result<(), String> {
-    bookmarks::remove(&agent, &path)
+fn remove_bookmark(agent: String, path: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        bookmarks::remote_remove(host_id, &agent, &path)
+    } else {
+        bookmarks::remove(&agent, &path)
+    }
 }
 
 #[tauri::command]

@@ -46,6 +46,7 @@ export default {
   'sidebar.toggle': '收合 / 展開側邊欄',
   'sidebar.refresh': '重新整理',
   'sidebar.addFolder': '新增資料夾',
+  'sidebar.addFolderRemoteHint': '輸入伺服器上的資料夾絕對路徑（如 /app/project）：',
   'sidebar.stats': '統計總覽',
   'sidebar.history': '匯出歷史',
   'sidebar.more': '更多',

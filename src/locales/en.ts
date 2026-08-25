@@ -45,6 +45,7 @@ export default {
   'sidebar.toggle': 'Toggle sidebar',
   'sidebar.refresh': 'Refresh',
   'sidebar.addFolder': 'Add folder',
+  'sidebar.addFolderRemoteHint': 'Absolute path on the server (e.g. /app/project):',
   'sidebar.stats': 'Statistics',
   'sidebar.history': 'Export history',
   'sidebar.more': 'More',

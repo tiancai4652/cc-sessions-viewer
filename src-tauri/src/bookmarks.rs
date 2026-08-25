@@ -55,6 +55,68 @@ pub fn remove(agent: &str, path: &str) -> Result<(), String> {
     write_all(&map)
 }
 
+// ---- 远程主机书签（host → agent → [服务器路径]）----
+
+fn remote_bookmarks_path() -> PathBuf {
+    home()
+        .join(".claude")
+        .join(".session-viewer-remote-bookmarks.json")
+}
+
+type RemoteBookmarksMap = HashMap<String, HashMap<String, Vec<String>>>;
+
+fn read_remote_all() -> RemoteBookmarksMap {
+    let p = remote_bookmarks_path();
+    if !p.exists() {
+        return RemoteBookmarksMap::new();
+    }
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<RemoteBookmarksMap>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_remote_all(map: &RemoteBookmarksMap) -> Result<(), String> {
+    let p = remote_bookmarks_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json =
+        serde_json::to_string_pretty(map).map_err(|e| format!("Failed to serialize: {e}"))?;
+    fs::write(&p, json).map_err(|e| format!("Failed to write remote bookmarks: {e}"))
+}
+
+pub fn remote_load(host: &str, agent: &str) -> Vec<String> {
+    read_remote_all()
+        .get(host)
+        .and_then(|m| m.get(agent))
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn remote_add(host: &str, agent: &str, path: &str) -> Result<(), String> {
+    let mut map = read_remote_all();
+    let list = map
+        .entry(host.to_string())
+        .or_default()
+        .entry(agent.to_string())
+        .or_default();
+    if !list.iter().any(|p| p == path) {
+        list.push(path.to_string());
+    }
+    write_remote_all(&map)
+}
+
+pub fn remote_remove(host: &str, agent: &str, path: &str) -> Result<(), String> {
+    let mut map = read_remote_all();
+    if let Some(agent_map) = map.get_mut(host) {
+        if let Some(list) = agent_map.get_mut(agent) {
+            list.retain(|p| p != path);
+        }
+    }
+    write_remote_all(&map)
+}
+
 pub fn count_sessions(dir: &Path) -> (usize, u64) {
     let mut count = 0usize;
     let mut last = 0u64;

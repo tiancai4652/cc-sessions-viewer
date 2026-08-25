@@ -80,10 +80,10 @@ export const deleteBackgroundMedia = (id: string) =>
   invoke<void>('delete_background_media', { id })
 
 export const addBookmark = (agent: Agent, path: string) =>
-  invoke<void>('add_bookmark', { agent, path })
+  invoke<void>('add_bookmark', { agent, path, host: activeHostId.value })
 
 export const removeBookmark = (agent: Agent, path: string) =>
-  invoke<void>('remove_bookmark', { agent, path })
+  invoke<void>('remove_bookmark', { agent, path, host: activeHostId.value })
 
 /** 在 `projectPath` 下新建 git worktree（同名新分支），落到
  *  `<projectPath>/.claude/worktrees/<name>`。返回新 worktree 的绝对路径。 */

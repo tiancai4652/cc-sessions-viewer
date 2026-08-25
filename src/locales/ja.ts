@@ -46,6 +46,7 @@ export default {
   'sidebar.toggle': 'サイドバーを開閉',
   'sidebar.refresh': '更新',
   'sidebar.addFolder': 'フォルダーを追加',
+  'sidebar.addFolderRemoteHint': 'サーバー上のフォルダの絶対パスを入力（例: /app/project）：',
   'sidebar.stats': '統計',
   'sidebar.history': 'エクスポート履歴',
   'sidebar.more': 'その他',
