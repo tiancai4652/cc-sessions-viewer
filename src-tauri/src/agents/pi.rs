@@ -17,10 +17,13 @@ use super::SessionSource;
 use crate::agent_command::AgentCommand;
 use crate::stats::pricing;
 use crate::stats::types::{CostSource, Turn};
-use crate::types::{Block, Msg, PiTreeNode, ProjectInfo, SessionMeta, SessionPage, UsageSummary};
+use crate::types::{
+    Block, Msg, PiTodoSummary, PiTodoTask, PiTreeNode, ProjectInfo, SessionMeta, SessionPage,
+    UsageSummary,
+};
 use crate::util::{
     append_jsonl_line, clean_title, home, mtime_millis, now_millis, parse_iso8601_ms,
-    validate_rename_name,
+    truncate_subtitle, validate_rename_name,
 };
 
 pub struct PiSource;
@@ -175,7 +178,21 @@ fn valid_timestamp(value: &str) -> bool {
 }
 
 fn normalize_cwd(value: &str) -> Option<String> {
-    let path = Path::new(value.trim());
+    let raw = value.trim();
+    if cfg!(windows) && raw.starts_with('/') {
+        let mut segments = Vec::new();
+        for segment in raw.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    segments.pop()?;
+                }
+                segment => segments.push(segment),
+            }
+        }
+        return (!segments.is_empty()).then(|| format!("/{}", segments.join("/")));
+    }
+    let path = Path::new(raw);
     if !path.is_absolute() {
         return None;
     }
@@ -190,7 +207,7 @@ fn normalize_cwd(value: &str) -> Option<String> {
                 }
             }
             Component::Normal(segment) => normalized.push(segment),
-            Component::Prefix(_) => return None,
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
         }
     }
     (normalized != Path::new("/")).then(|| normalized.to_string_lossy().to_string())
@@ -572,6 +589,7 @@ fn content_blocks(content: &Value, tool_id: Option<&str>, is_error: bool) -> Vec
                     .get("thinking")
                     .or_else(|| item.get("text"))
                     .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
                 {
                     blocks.push(Block {
                         kind: "thinking".into(),
@@ -603,6 +621,32 @@ fn content_blocks(content: &Value, tool_id: Option<&str>, is_error: bool) -> Vec
         });
     }
     blocks
+}
+
+fn pi_todo_summary(details: &Value) -> Option<PiTodoSummary> {
+    let tasks = details.get("tasks")?.as_array()?;
+    let tasks: Vec<PiTodoTask> = tasks
+        .iter()
+        .filter_map(|task| {
+            let subject = task.get("subject").and_then(Value::as_str)?.trim();
+            let status = task.get("status").and_then(Value::as_str)?.trim();
+            if subject.is_empty() || status.is_empty() {
+                return None;
+            }
+            Some(PiTodoTask {
+                subject: subject.to_string(),
+                status: status.to_string(),
+            })
+        })
+        .collect();
+    (!tasks.is_empty()).then(|| PiTodoSummary {
+        completed: tasks
+            .iter()
+            .filter(|task| task.status.eq_ignore_ascii_case("completed"))
+            .count(),
+        total: tasks.len(),
+        tasks,
+    })
 }
 
 /// Pi expands a slash skill into the complete `<skill ...>SKILL.md</skill>`
@@ -671,10 +715,14 @@ fn pi_image_prefix_end(text: &str) -> Option<usize> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if !text[i..].starts_with("[Image #") {
+        let marker = if text[i..].starts_with("[Image #") {
+            "[Image #"
+        } else if text[i..].starts_with("[#image ") {
+            "[#image "
+        } else {
             break;
-        }
-        let start = i + "[Image #".len();
+        };
+        let start = i + marker.len();
         let mut end = start;
         while end < bytes.len() && bytes[end].is_ascii_digit() {
             end += 1;
@@ -744,6 +792,25 @@ fn entry_to_msgs(entry: &PiEntry) -> Vec<Msg> {
                         });
                     }
                 }
+                // Pi records an interrupted turn as an assistant entry with no
+                // content and `stopReason: "aborted"`. Preserve that user action
+                // as a lightweight cancellation note instead of dropping it.
+                let aborted = message
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    == Some("aborted");
+                let error_message = message
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty());
+                let cancelled = aborted || error_message == Some("Operation aborted");
+                if cancelled {
+                    blocks.push(Block {
+                        kind: "text".into(),
+                        text: Some(error_message.unwrap_or("Operation aborted").into()),
+                        ..Default::default()
+                    });
+                }
                 let model = message
                     .get("model")
                     .and_then(Value::as_str)
@@ -755,12 +822,12 @@ fn entry_to_msgs(entry: &PiEntry) -> Vec<Msg> {
                     sidechain: false,
                     model,
                     blocks,
-                    meta_kind: None,
+                    meta_kind: cancelled.then(|| "cancelled".into()),
                 }];
             }
             "toolResult" => {
                 let id = message.get("toolCallId").and_then(Value::as_str);
-                let blocks = content_blocks(
+                let mut blocks = content_blocks(
                     message.get("content").unwrap_or(&Value::Null),
                     id,
                     message
@@ -768,6 +835,13 @@ fn entry_to_msgs(entry: &PiEntry) -> Vec<Msg> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 );
+                if let Some(summary) = message.get("details").and_then(pi_todo_summary) {
+                    for block in &mut blocks {
+                        if block.kind == "tool_result" {
+                            block.pi_todo_summary = Some(summary.clone());
+                        }
+                    }
+                }
                 return vec![Msg {
                     uuid: Some(entry.id.clone()),
                     role: "assistant".into(),
@@ -1134,6 +1208,35 @@ fn user_text(entry: &Value) -> Option<String> {
     }
 }
 
+fn last_user_prompt(bytes: &[u8]) -> Option<String> {
+    let parsed = parse_entries(bytes).ok()?;
+    parsed
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| {
+            entry.value.get("type").and_then(Value::as_str) == Some("message")
+                && entry.value.pointer("/message/role").and_then(Value::as_str) == Some("user")
+        })
+        .filter_map(|entry| {
+            let mut messages = entry_to_msgs(entry);
+            crate::util::post_process_session_msgs(&mut messages);
+            for message in &mut messages {
+                normalize_pi_skill_blocks(&mut message.blocks);
+            }
+            messages.into_iter().find_map(|message| {
+                message
+                    .blocks
+                    .into_iter()
+                    .filter(|block| block.kind == "text")
+                    .filter_map(|block| block.text)
+                    .map(|text| truncate_subtitle(&text))
+                    .find(|text| !text.is_empty())
+            })
+        })
+        .find(|text| !text.is_empty())
+}
+
 fn tree_summary(bytes: &[u8]) -> TreeSummary {
     let mut entries: Vec<(String, Option<String>, Value)> = Vec::new();
     let mut version = 3u64;
@@ -1381,6 +1484,11 @@ impl SessionSource for PiSource {
         }
         Ok(messages)
     }
+
+    fn last_prompt(&self, path: &str) -> Result<Option<String>, String> {
+        Ok(last_user_prompt(&stable_bytes(Path::new(path))?))
+    }
+
     fn session_tree(&self, path: &str) -> Result<Vec<PiTreeNode>, String> {
         let parsed = parse_entries(&stable_bytes(Path::new(path))?)?;
         Ok(tree_nodes(&parsed))
@@ -1740,6 +1848,12 @@ Use tmux-bridge for pane control.
             ),
             "[Image #1] [Image #2] /smux"
         );
+        assert_eq!(
+            normalize_pi_skill_text(
+                "[#image 1] <skill name=\"smux\" location=\"/tmp/smux/SKILL.md\">\ndocs\n</skill>"
+            ),
+            "[#image 1] /smux"
+        );
     }
 
     #[test]
@@ -1836,6 +1950,15 @@ Use tmux-bridge for pane control.
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_windows_drive_absolute_cwds() {
+        assert_eq!(
+            normalize_cwd(r"D:\tmp\pi-project\.\child\.."),
+            Some(r"D:\tmp\pi-project".to_string())
+        );
+    }
+
     #[test]
     fn data_root_precedence_honors_environment_then_settings_then_default() {
         let home = PathBuf::from("/home/tester");
@@ -1889,6 +2012,83 @@ Use tmux-bridge for pane control.
         assert_eq!(meta.message_count, 2);
         assert_eq!(meta.pi_entry_count, Some(4));
         assert_eq!(meta.pi_branch_count, Some(1));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn last_prompt_reads_the_latest_pi_user_message() {
+        let root = temp_root("last-prompt");
+        let path = write_session(
+            &root,
+            "session.jsonl",
+            &[
+                header(3, "session", "/tmp/project"),
+                serde_json::json!({"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"first prompt"}]}}),
+                serde_json::json!({"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":"answer"}}),
+                serde_json::json!({"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":[{"type":"image","source":{"media_type":"image/png","data":"AQID"}},{"type":"text","text":"latest prompt"}]}}),
+            ],
+        );
+
+        assert_eq!(
+            PiSource
+                .last_prompt(path.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("latest prompt")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn last_prompt_preserves_windows_clipboard_image_tokens() {
+        let root = temp_root("last-prompt-clipboard");
+        let first = root.join("pi-clipboard-first.png");
+        let second = root.join("pi-clipboard-second.png");
+        fs::write(&first, []).unwrap();
+        fs::write(&second, []).unwrap();
+        let prompt = format!(
+            "hi, {}, ooo, {}, 只需要回复我hi即可",
+            first.display(),
+            second.display()
+        );
+        let path = write_session(
+            &root,
+            "session.jsonl",
+            &[
+                header(3, "session", "/tmp/project"),
+                serde_json::json!({"type":"message","id":"u","message":{"role":"user","content":[{"type":"text","text":prompt}]}}),
+            ],
+        );
+
+        assert_eq!(
+            PiSource
+                .last_prompt(path.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("hi, [Image #1], ooo, [Image #2], 只需要回复我hi即可")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn last_prompt_normalizes_pi_skill_context_before_truncating() {
+        let root = temp_root("last-prompt-skill");
+        let path = write_session(
+            &root,
+            "session.jsonl",
+            &[
+                header(3, "session", "/tmp/project"),
+                serde_json::json!({"type":"message","id":"u","message":{"role":"user","content":[{"type":"text","text":"<skill name=\"git-push\" location=\"/tmp/SKILL.md\">\n# Git Push\n</skill> only this"}]}}),
+            ],
+        );
+
+        assert_eq!(
+            PiSource
+                .last_prompt(path.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("/git-push only this")
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2007,6 +2207,73 @@ Use tmux-bridge for pane control.
             messages[0].blocks[0].text.as_deref(),
             Some("$ git pull\nAlready up to date.")
         );
+    }
+
+    #[test]
+    fn preserves_pi_todo_details_for_markdown_rendering() {
+        let entry = PiEntry {
+            id: "todo-result".into(),
+            parent_id: None,
+            value: serde_json::json!({
+                "type": "message",
+                "id": "todo-result",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-todo",
+                    "toolName": "todo",
+                    "content": [{"type": "text", "text": "Updated #2 (in_progress → completed)"}],
+                    "details": {
+                        "tasks": [
+                            {"id": 1, "subject": "第一项", "status": "completed"},
+                            {"id": 2, "subject": "第二项", "status": "in_progress"}
+                        ]
+                    }
+                }
+            }),
+        };
+        let messages = entry_to_msgs(&entry);
+        let summary = messages[0].blocks[0].pi_todo_summary.as_ref().unwrap();
+        assert_eq!(summary.completed, 1);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.tasks[1].subject, "第二项");
+    }
+
+    #[test]
+    fn ignores_empty_pi_thinking_blocks() {
+        let entry = PiEntry {
+            id: "thinking".into(),
+            parent_id: None,
+            value: serde_json::json!({
+                "type":"message",
+                "id":"thinking",
+                "message":{"role":"assistant","content":[
+                    {"type":"thinking","thinking":""},
+                    {"type":"thinking","thinking":"  \n  "},
+                    {"type":"text","text":"done"}
+                ]}
+            }),
+        };
+        let messages = entry_to_msgs(&entry);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].blocks.iter().all(|block| block.kind != "thinking"));
+        assert_eq!(messages[0].blocks[0].text.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn keeps_pi_aborted_turn_as_cancelled_note() {
+        let entry = PiEntry {
+            id: "aborted".into(),
+            parent_id: None,
+            value: serde_json::json!({
+                "type":"message",
+                "id":"aborted",
+                "message":{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"Operation aborted"}
+            }),
+        };
+        let messages = entry_to_msgs(&entry);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].meta_kind.as_deref(), Some("cancelled"));
+        assert_eq!(messages[0].blocks[0].text.as_deref(), Some("Operation aborted"));
     }
 
     #[test]

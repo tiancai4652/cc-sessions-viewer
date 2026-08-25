@@ -77,7 +77,11 @@ fn list_projects(
     }
     let bm = bookmarks::load(&agent);
     for bp in bm {
-        if out.iter().any(|p| p.display_path == bp) {
+        if let Some(project) = out
+            .iter_mut()
+            .find(|p| project_paths_equal(&p.display_path, &bp))
+        {
+            project.bookmarked = true;
             continue;
         }
         let bp_path = Path::new(&bp);
@@ -100,6 +104,63 @@ fn list_projects(
     }
     inject_worktrees(&agent, &mut out);
     Ok(out)
+}
+
+/// Compare project paths using the platform's path spelling rules.
+///
+/// Kimi stores Windows `cwd` values with `/`, while folder bookmarks may be
+/// returned by the file picker with `\\`. Windows paths are also
+/// case-insensitive. Keep the existing exact-string behavior on Unix-like
+/// systems so their project keys and display paths remain unchanged.
+#[cfg(windows)]
+fn project_paths_equal(left: &str, right: &str) -> bool {
+    fn key(path: &str) -> String {
+        let normalized = path.replace('\\', "/");
+        let trimmed = normalized.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return normalized.to_lowercase();
+        }
+        let mut trimmed = trimmed.to_lowercase();
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            trimmed.push('/');
+        }
+        trimmed
+    }
+
+    key(left) == key(right)
+}
+
+#[cfg(not(windows))]
+fn project_paths_equal(left: &str, right: &str) -> bool {
+    left == right
+}
+
+#[cfg(test)]
+mod project_path_tests {
+    use super::project_paths_equal;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_paths_match_across_common_spellings() {
+        assert!(project_paths_equal(
+            r"D:\AI\axure\electron-demo",
+            "d:/AI/axure/electron-demo/"
+        ));
+        assert!(project_paths_equal(r"C:\", "c:/"));
+        assert!(!project_paths_equal("/", ""));
+        assert!(!project_paths_equal(
+            r"D:\AI\axure\electron-demo",
+            "D:/AI/axure/other-demo"
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_project_paths_keep_exact_string_semantics() {
+        assert!(project_paths_equal("/tmp/project", "/tmp/project"));
+        assert!(!project_paths_equal("/tmp/project", "/tmp/project/"));
+        assert!(!project_paths_equal("/tmp/project", r"\tmp\project"));
+    }
 }
 
 /// 支持本应用 worktree 展示/创建的 agent：Claude、Codex、Grok Build、Kimi Code、Pi 都按 `cwd` 归属会话。
@@ -1658,6 +1719,25 @@ fn spawn_terminal(command: &AgentCommand, cwd: &str, _terminal_app: &str) -> Res
 
     #[cfg(target_os = "windows")]
     {
+        // Kimi's Node runtime can assert in win\util.c while changing its
+        // process title when it is launched through PowerShell + `start`.
+        // Launch its console executable directly with the requested cwd;
+        // other agents keep the shared PowerShell path handling below.
+        if command.program() == "kimi" && !command.has_extra_args() && !command.args().is_empty() {
+            let kimi_exe = agents::kimi::kimi_home().join("bin").join("kimi.exe");
+            let program = if kimi_exe.is_file() {
+                kimi_exe
+            } else {
+                PathBuf::from("kimi")
+            };
+            std::process::Command::new(program)
+                .args(command.args())
+                .current_dir(cwd)
+                .spawn()
+                .map_err(|e| format!("Failed to launch Kimi Code: {e}"))?;
+            return Ok(());
+        }
+
         // 编码后的命令里已含 powershell_refresh_path()：起来的 powershell 会以继承到的
         // $processPath 打头、再并上注册表 User + Machine PATH，无需在 cmd 这层注入 PATH
         // （注入反而会覆盖掉继承来的完整 PATH，留下未展开的注册表字面量）。
@@ -1781,6 +1861,13 @@ async fn check_cli_versions() -> Result<Vec<types::CliVersionInfo>, String> {
     tauri::async_runtime::spawn_blocking(cli_env::check_all_versions)
         .await
         .map_err(|e| format!("join: {e}"))
+}
+
+#[tauri::command]
+async fn check_cli_version(cli_name: String) -> Result<types::CliVersionInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || cli_env::check_version(&cli_name))
+        .await
+        .map_err(|e| format!("join: {e}"))?
 }
 
 #[tauri::command]
@@ -2722,6 +2809,7 @@ pub fn run() {
             tray_quick_stats,
             set_tray_enabled_agents,
             check_cli_versions,
+            check_cli_version,
             install_cli,
             upgrade_cli,
             upgrade_all_clis,

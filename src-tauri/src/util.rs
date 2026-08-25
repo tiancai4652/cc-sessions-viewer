@@ -294,7 +294,7 @@ pub fn clean_title(raw: &str) -> String {
 pub fn truncate_subtitle(raw: &str) -> String {
     use once_cell::sync::Lazy;
     static RE_STRIP: Lazy<regex_lite::Regex> = Lazy::new(|| {
-        regex_lite::Regex::new(r"@\[?[A-Za-z0-9_./-]+\]?|\[Image[^\]]*\]|\!\[[^\]]*\]").unwrap()
+        regex_lite::Regex::new(r"@\[?[A-Za-z0-9_./-]+\]?|\!\[[^\]]*\]").unwrap()
     });
     let line = raw
         .lines()
@@ -724,6 +724,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncate_subtitle_preserves_image_tokens() {
+        assert_eq!(
+            truncate_subtitle("hello [Image #1] then [#image 2]"),
+            "hello [Image #1] then [#image 2]"
+        );
+    }
+
+    #[test]
     fn yyyymmdd_at_unix_epoch_is_1970_01_01() {
         assert_eq!(yyyymmdd_utc(0), "1970-01-01");
     }
@@ -988,6 +996,23 @@ mod tests {
 // ─── 消息后处理：提取文本块中的图片与文件物理路径并抬升为独立 Block ───
 
 pub fn post_process_session_msgs(msgs: &mut [Msg]) {
+    post_process_session_msgs_inner(msgs, true, true);
+}
+
+/// Finish messages whose attachment blocks were already recovered from the
+/// source protocol without interpreting paths in their text as attachments.
+pub fn post_process_session_msgs_without_path_lifting(msgs: &mut [Msg]) {
+    post_process_session_msgs_inner(msgs, false, false);
+}
+
+/// Codex already recovers protocol attachments before this pass. Keep explicit
+/// `@"path"`/`@[path]` references and legacy clipboard image paths, but leave
+/// ordinary absolute paths in user prose untouched.
+pub(crate) fn post_process_session_msgs_without_unmarked_path_lifting(msgs: &mut [Msg]) {
+    post_process_session_msgs_inner(msgs, true, false);
+}
+
+fn post_process_session_msgs_inner(msgs: &mut [Msg], lift_paths: bool, lift_unmarked_paths: bool) {
     for msg in msgs {
         if msg.role != "user" {
             continue;
@@ -998,9 +1023,10 @@ pub fn post_process_session_msgs(msgs: &mut [Msg]) {
             msg.blocks.iter().filter_map(attachment_key).collect();
         let mut new_blocks = Vec::new();
         for block in std::mem::take(&mut msg.blocks) {
-            if block.kind == "text" {
+            if lift_paths && block.kind == "text" {
                 if let Some(text) = &block.text {
-                    let (lifted, remaining_text) = lift_paths_from_text_with_clipboard_tags(text);
+                    let (lifted, remaining_text) =
+                        lift_paths_from_text_with_options(text, true, lift_unmarked_paths);
                     for lifted_block in lifted {
                         if let Some(key) = attachment_key(&lifted_block) {
                             if !attachment_keys.insert(key) {
@@ -1034,8 +1060,9 @@ pub fn post_process_session_msgs(msgs: &mut [Msg]) {
 /// 只依据当前消息实际解析出的块和正文 token 判断，不依赖文件名、会话示例或固定
 /// 的编号；因此普通图片不会因为正文里另有一个图片 token 而被误标记。
 fn bind_inline_image_placeholders(msg: &mut Msg) {
-    let image_token_re = regex_lite::Regex::new(r"\[Image #(\d+)\]").expect("valid regex");
-    let image_numbers: HashSet<usize> = msg
+    let image_token_re =
+        regex_lite::Regex::new(r"(?i)\[(?:image #(\d+)|#image (\d+))\]").expect("valid regex");
+    let image_tokens: Vec<(usize, String)> = msg
         .blocks
         .iter()
         .filter(|block| block.kind == "text")
@@ -1043,13 +1070,24 @@ fn bind_inline_image_placeholders(msg: &mut Msg) {
         .flat_map(|text| {
             image_token_re.captures_iter(text).filter_map(|caps| {
                 caps.get(1)
-                    .and_then(|value| value.as_str().parse::<usize>().ok())
+                    .or_else(|| caps.get(2))
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .parse::<usize>()
+                            .ok()
+                            .map(|number| (number, caps.get(0).unwrap().as_str().to_string()))
+                    })
             })
         })
         .collect();
-    if image_numbers.is_empty() {
+    if image_tokens.is_empty() {
         return;
     }
+    let image_numbers: HashSet<usize> = image_tokens
+        .iter()
+        .map(|(number, _)| *number)
+        .collect();
 
     // Agent-specific readers may already have recovered an exact binding from the
     // source protocol (Claude's interleaved content is one such case). Keep those
@@ -1084,7 +1122,11 @@ fn bind_inline_image_placeholders(msg: &mut Msg) {
         if block.inline_placeholder.is_some() || !image_numbers.contains(&attachment_position) {
             continue;
         }
-        let placeholder = format!("[Image #{attachment_position}]");
+        let placeholder = image_tokens
+            .iter()
+            .find(|(number, _)| *number == attachment_position)
+            .map(|(_, token)| token.clone())
+            .unwrap_or_else(|| format!("[Image #{attachment_position}]"));
         if used.insert(placeholder.clone()) {
             block.inline_placeholder = Some(placeholder);
         }
@@ -1200,14 +1242,14 @@ pub fn edge_reference_flags(text: &str, refs: &[(usize, usize)]) -> Vec<bool> {
 
 #[cfg(test)]
 fn lift_paths_from_text(text: &str) -> (Vec<Block>, String) {
-    lift_paths_from_text_inner(text, false)
+    lift_paths_from_text_with_options(text, false, true)
 }
 
-fn lift_paths_from_text_with_clipboard_tags(text: &str) -> (Vec<Block>, String) {
-    lift_paths_from_text_inner(text, true)
-}
-
-fn lift_paths_from_text_inner(text: &str, preserve_clipboard_tags: bool) -> (Vec<Block>, String) {
+fn lift_paths_from_text_with_options(
+    text: &str,
+    preserve_clipboard_tags: bool,
+    lift_unmarked_paths: bool,
+) -> (Vec<Block>, String) {
     let mut lifted = Vec::new();
     let mut cleaned_text = text.to_string();
 
@@ -1223,9 +1265,17 @@ fn lift_paths_from_text_inner(text: &str, preserve_clipboard_tags: bool) -> (Vec
     }
     cleaned_text = strip_edge_references(&cleaned_text, &refs);
 
-    // 2. `@path` / `@"path"` 是正文语义，必须原样保留在原位置。
-    //    旧版实现会把它们提升成顶部 file block；这会让历史消息和实时消息的
-    //    布局不一致，也会让用户输入中的文件位置丢失。
+    // 2. `@"path"` 是显式附件引用；未加引号的 `@path` 是正文里的 CLI 指令/提及，
+    //    必须原样保留在原位置。显式引用沿用 @[path] 的首尾清理规则，中间引用保留原文。
+    let re_quoted = regex_lite::Regex::new(r#"@\"([^\"]+)\""#).expect("valid regex");
+    let mut quoted_refs = Vec::new();
+    for caps in re_quoted.captures_iter(&cleaned_text) {
+        let whole = caps.get(0).unwrap();
+        let path = caps.get(1).unwrap().as_str().trim().to_string();
+        lift_path_block(&path, &mut lifted);
+        quoted_refs.push((whole.start(), whole.end()));
+    }
+    cleaned_text = strip_edge_references(&cleaned_text, &quoted_refs);
 
     // 2b. 提取 [name](path/) 形式的文件夹/文件 markdown 链接（Codex 文件夹引用格式）
     let re_mdlink = regex_lite::Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").expect("valid regex");
@@ -1267,7 +1317,12 @@ fn lift_paths_from_text_inner(text: &str, preserve_clipboard_tags: bool) -> (Vec
     // 共享路径和 `\\?\` 扩展路径也在这里处理；路径组件允许空格和 Unicode 用户名。
     // clipboard 图片的文件名有稳定前缀。单独保留其非贪婪匹配，避免两张图之间的正文
     // 被通用路径正则吞进一个伪路径（`clipboard-a.png text /tmp/clipboard-b.png`）。
-    let re_clipboard_image = regex_lite::Regex::new(
+    // Pi/Kimi have used both `clipboard-*` (macOS/Linux) and
+    // `pi-clipboard-*` (Windows) names over time.  A session can be read on a
+    // different platform than the one that created it, so the filename
+    // convention must not depend on the viewer's compile target.
+    let clipboard_prefix = r#"(?: pi-)? clipboard-"#;
+    let re_clipboard_image = regex_lite::Regex::new(&format!(
         r#"(?xi)
         (?:
             ~[/\\]
@@ -1278,9 +1333,9 @@ fn lift_paths_from_text_inner(text: &str, preserve_clipboard_tags: bool) -> (Vec
             | \\\\ [^/\\\r\n]
         )
         (?: [^/\\\r\n]+ [/\\] )*?
-        clipboard- [^/\\\r\n]*? \. (?:png|jpe?g|gif|webp|bmp|tiff|ico)
+        {clipboard_prefix} [^/\\\r\n]*? \. (?:png|jpe?g|gif|webp|bmp|tiff|ico)
         "#,
-    )
+    ))
     .expect("valid regex");
     let re_abs = regex_lite::Regex::new(
         r#"(?x)
@@ -1304,47 +1359,71 @@ fn lift_paths_from_text_inner(text: &str, preserve_clipboard_tags: bool) -> (Vec
 
     let mut temp = String::new();
     let mut last = 0;
-    for caps in re_abs.captures_iter(&cleaned_text) {
-        let whole = caps.get(0).unwrap();
-        let path = caps.get(1).unwrap().as_str().trim().to_string();
+    if lift_unmarked_paths {
+        for caps in re_abs.captures_iter(&cleaned_text) {
+            let whole = caps.get(0).unwrap();
+            let path = caps.get(1).unwrap().as_str().trim().to_string();
 
-        let capture = caps.get(1).unwrap();
-        let capture_start = capture.start();
-        // 行内 `@/path` 已在步骤 2 识别；正文必须保留其原文，不能被这里再次剥走。
-        if (capture_start > 0 && cleaned_text.as_bytes()[capture_start - 1] == b'@')
-            || (capture_start >= 2 && cleaned_text[..capture_start].ends_with("@\""))
-        {
-            continue;
-        }
-        if is_rust_diagnostic_location(&cleaned_text, capture_start) {
-            continue;
-        }
-
-        let clipboard_paths = re_clipboard_image.find_iter(&path).collect::<Vec<_>>();
-        if clipboard_paths.len() > 1 {
-            for clipboard_path in clipboard_paths {
-                let start = capture_start + clipboard_path.start();
-                let end = capture_start + clipboard_path.end();
-                let clipboard_path = clipboard_path.as_str();
-                temp.push_str(&cleaned_text[last..start]);
-                if preserve_clipboard_tags && is_clipboard_image_path(clipboard_path) {
-                    temp.push_str(CLIPBOARD_IMAGE_TAG);
-                }
-                lift_path_block(clipboard_path, &mut lifted);
-                last = end;
+            let capture = caps.get(1).unwrap();
+            let capture_start = capture.start();
+            // 正则可能从未加引号的 `@docs/foo/bar.md` 中间斜杠开始命中。只要当前
+            // whitespace-delimited token 内已经出现 `@`，整个 token 都属于正文指令，跳过。
+            let token_start = cleaned_text[..capture_start]
+                .rfind(char::is_whitespace)
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            if cleaned_text[token_start..capture_start].contains('@') {
+                continue;
             }
-            continue;
-        }
+            if is_rust_diagnostic_location(&cleaned_text, capture_start) {
+                continue;
+            }
 
-        temp.push_str(&cleaned_text[last..capture_start]);
-        if preserve_clipboard_tags && is_clipboard_image_path(&path) {
-            temp.push_str(CLIPBOARD_IMAGE_TAG);
+            let clipboard_paths = re_clipboard_image.find_iter(&path).collect::<Vec<_>>();
+            if clipboard_paths.len() > 1 {
+                for clipboard_path in clipboard_paths {
+                    let start = capture_start + clipboard_path.start();
+                    let end = capture_start + clipboard_path.end();
+                    let clipboard_path = clipboard_path.as_str();
+                    temp.push_str(&cleaned_text[last..start]);
+                    if preserve_clipboard_tags && is_clipboard_image_reference(clipboard_path) {
+                        temp.push_str(CLIPBOARD_IMAGE_TAG);
+                    }
+                    lift_path_block(clipboard_path, &mut lifted);
+                    last = end;
+                }
+                continue;
+            }
+
+            temp.push_str(&cleaned_text[last..capture_start]);
+            if preserve_clipboard_tags && is_clipboard_image_reference(&path) {
+                temp.push_str(CLIPBOARD_IMAGE_TAG);
+            }
+            last = whole.end();
+            lift_path_block(&path, &mut lifted);
         }
-        last = whole.end();
-        lift_path_block(&path, &mut lifted);
+    } else {
+        // Codex protocol records already provide real file/image blocks. The
+        // only unmarked paths still worth recovering are legacy clipboard
+        // images; ordinary document paths are prose and stay in place.
+        for path_match in re_clipboard_image.find_iter(&cleaned_text) {
+            let start = path_match.start();
+            let end = path_match.end();
+            let path = path_match.as_str();
+            temp.push_str(&cleaned_text[last..start]);
+            if preserve_clipboard_tags && is_clipboard_image_reference(path) {
+                temp.push_str(CLIPBOARD_IMAGE_TAG);
+            }
+            lift_path_block(path, &mut lifted);
+            last = end;
+        }
     }
     temp.push_str(&cleaned_text[last..]);
     cleaned_text = temp;
+
+    if !lift_unmarked_paths {
+        return (lifted, cleaned_text.trim().to_string());
+    }
 
     // 4. 对余下文本运行逐行文件提炼（处理相对路径等）
     let mut remaining_lines = Vec::new();
@@ -1365,7 +1444,7 @@ fn lift_paths_from_text_inner(text: &str, preserve_clipboard_tags: bool) -> (Vec
 
         if let Some(path) = parse_line_as_path(trimmed_line) {
             lift_path_block(&path, &mut lifted);
-            if preserve_clipboard_tags && is_clipboard_image_path(&path) {
+            if preserve_clipboard_tags && is_clipboard_image_reference(&path) {
                 remaining_lines.push(CLIPBOARD_IMAGE_TAG);
             }
         } else {
@@ -1404,6 +1483,19 @@ fn lift_path_block(path: &str, lifted: &mut Vec<Block>) {
     let exists = path_buf.exists();
     let is_dir = exists && path_buf.is_dir();
 
+    // Pi/Kimi persist pasted screenshots as temp-file paths. Those files may
+    // be gone by the time an old session is reopened; keep the attachment in
+    // the image lane so the UI can show a broken-image state instead of a file chip.
+    if is_clipboard_image_reference(path) && is_image_file(&path_buf) {
+        lifted.push(Block {
+            kind: "image".to_string(),
+            image_src: Some(path.to_string()),
+            image_unavailable: (!exists || is_dir).then_some(true),
+            ..Default::default()
+        });
+        return;
+    }
+
     if exists && !is_dir && is_image_file(&path_buf) {
         lifted.push(Block {
             kind: "image".to_string(),
@@ -1437,7 +1529,9 @@ fn is_clipboard_image_reference(path: &str) -> bool {
     let Some(name) = components.next_back() else {
         return false;
     };
-    name.to_ascii_lowercase().starts_with("clipboard-")
+    let name = name.to_ascii_lowercase();
+    name.starts_with("clipboard-")
+        || name.starts_with("pi-clipboard-")
         || components.any(|component| component.eq_ignore_ascii_case("clipboard"))
 }
 
@@ -1806,19 +1900,27 @@ Only after the original task is complete, process this follow-up in the order re
     }
 
     #[test]
-    fn test_trailing_at_file_references_stay_in_the_original_text_position() {
-        let text = "我加了几个附件，回答我即可 @\"/tmp/one.xlsx\" @\"docs/two.md\" @\".vscode/launch.json\"";
+    fn unquoted_at_paths_are_prose_not_attachment_blocks() {
+        let text = "@docs/前端技术实现/结算需求变更/页面改动清单.md @docs/前端技术实现/结算需求变更/页面改动清单.md\n\n这两个是结算需求开发计划，一个是清单，一个是详细。\n\n@/Users/wuchao/develop/protocol/ningxiaoshe/docs/更新记录/active/M06-应付结算单.md 这个是需求文档PRD";
         let (blocks, remaining) = lift_paths_from_text(text);
         assert!(blocks.is_empty());
         assert_eq!(remaining, text);
     }
 
     #[test]
+    fn test_trailing_at_file_references_stay_in_the_original_text_position() {
+        let text = "我加了几个附件，回答我即可 @\"/tmp/one.xlsx\" @\"docs/two.md\" @\".vscode/launch.json\"";
+        let (blocks, remaining) = lift_paths_from_text(text);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(remaining, "我加了几个附件，回答我即可");
+    }
+
+    #[test]
     fn test_multiple_leading_at_file_references_stay_in_the_original_text_position() {
         let text = "@\"src/a.ts\" @\"src/b.ts\" 比较两个文件";
         let (blocks, remaining) = lift_paths_from_text(text);
-        assert!(blocks.is_empty());
-        assert_eq!(remaining, text);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(remaining, "比较两个文件");
     }
 
     #[test]
@@ -1826,8 +1928,9 @@ Only after the original task is complete, process this follow-up in the order re
         let text = "这个应该像Claude一样/var/folders/8h/ddvbjjrn74q1v55wywphwkdc0000gn/T/clipboard-2026-07-05-122944-350E5680.png";
         let (blocks, remaining) = lift_paths_from_text(text);
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].kind, "file");
-        assert_eq!(blocks[0].file_path.as_deref().unwrap(), "/var/folders/8h/ddvbjjrn74q1v55wywphwkdc0000gn/T/clipboard-2026-07-05-122944-350E5680.png");
+        assert_eq!(blocks[0].kind, "image");
+        assert_eq!(blocks[0].image_src.as_deref().unwrap(), "/var/folders/8h/ddvbjjrn74q1v55wywphwkdc0000gn/T/clipboard-2026-07-05-122944-350E5680.png");
+        assert_eq!(blocks[0].image_unavailable, Some(true));
         assert_eq!(remaining, "这个应该像Claude一样");
     }
 
@@ -1837,8 +1940,9 @@ Only after the original task is complete, process this follow-up in the order re
         let text = format!("请看这个截图 {path} 并说明问题");
         let (blocks, remaining) = lift_paths_from_text(&text);
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].kind, "file");
-        assert_eq!(blocks[0].file_path.as_deref(), Some(path));
+        assert_eq!(blocks[0].kind, "image");
+        assert_eq!(blocks[0].image_src.as_deref(), Some(path));
+        assert_eq!(blocks[0].image_unavailable, Some(true));
         assert_eq!(remaining, "请看这个截图  并说明问题");
     }
 
@@ -1851,8 +1955,9 @@ Only after the original task is complete, process this follow-up in the order re
         let (blocks, remaining) = lift_paths_from_text(&text);
 
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].file_path.as_deref(), Some(first));
-        assert_eq!(blocks[1].file_path.as_deref(), Some(second));
+        assert_eq!(blocks[0].image_src.as_deref(), Some(first));
+        assert_eq!(blocks[1].image_src.as_deref(), Some(second));
+        assert!(blocks.iter().all(|block| block.image_unavailable == Some(true)));
         assert_eq!(remaining, "请看  hihhi ，一共几张图？");
     }
 
@@ -1860,6 +1965,9 @@ Only after the original task is complete, process this follow-up in the order re
     fn test_clipboard_image_reference_is_cross_platform() {
         assert!(is_clipboard_image_reference(
             r#"C:\Users\Jane Doe\AppData\Local\Temp\clipboard-2026-08-21.png"#
+        ));
+        assert!(is_clipboard_image_reference(
+            r#"C:\Users\Jane Doe\AppData\Local\Temp\pi-clipboard-2026-08-21.png"#
         ));
         assert!(is_clipboard_image_reference(
             r#"\\?\C:\Users\Jane Doe\AppData\Local\Temp\clipboard-2026-08-21.png"#
@@ -1873,14 +1981,63 @@ Only after the original task is complete, process this follow-up in the order re
     }
 
     #[test]
+    fn test_post_process_binds_pi_clipboard_images_cross_platform() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-sessions-viewer-pi-clipboard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let first = root.join("pi-clipboard-first.png");
+        let second = root.join("pi-clipboard-second.png");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+
+        let text = format!(
+            "hi, {}, ooo, {} , 只需要回答我hi即可",
+            first.display(),
+            second.display()
+        );
+        let mut msgs = vec![Msg {
+            role: "user".to_string(),
+            blocks: vec![text_block("text", &text)],
+            ..Default::default()
+        }];
+
+        post_process_session_msgs(&mut msgs);
+
+        let images: Vec<&Block> = msgs[0]
+            .blocks
+            .iter()
+            .filter(|block| block.kind == "image")
+            .collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].image_src.as_deref(), first.to_str());
+        assert_eq!(images[1].image_src.as_deref(), second.to_str());
+        assert_eq!(images[0].inline_placeholder.as_deref(), Some("[Image #1]"));
+        assert_eq!(images[1].inline_placeholder.as_deref(), Some("[Image #2]"));
+        assert_eq!(
+            msgs[0]
+                .blocks
+                .iter()
+                .find_map(|block| (block.kind == "text").then_some(block.text.as_deref()))
+                .flatten(),
+            Some("hi, [Image #1], ooo, [Image #2] , 只需要回答我hi即可")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn test_lift_mix_bracket_and_raw_path() {
         let text = "@[.env.local] /var/folders/8h/ddvbjjrn74q1v55wywphwkdc0000gn/T/clipboard-2026-07-05-123507-F13776EE.png\n\nhello";
         let (blocks, remaining) = lift_paths_from_text(text);
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].kind, "file");
         assert_eq!(blocks[0].file_path.as_deref().unwrap(), ".env.local");
-        assert_eq!(blocks[1].kind, "file");
-        assert_eq!(blocks[1].file_path.as_deref().unwrap(), "/var/folders/8h/ddvbjjrn74q1v55wywphwkdc0000gn/T/clipboard-2026-07-05-123507-F13776EE.png");
+        assert_eq!(blocks[1].kind, "image");
+        assert_eq!(blocks[1].image_src.as_deref().unwrap(), "/var/folders/8h/ddvbjjrn74q1v55wywphwkdc0000gn/T/clipboard-2026-07-05-123507-F13776EE.png");
+        assert_eq!(blocks[1].image_unavailable, Some(true));
         assert_eq!(remaining, "hello");
     }
 }
