@@ -7,7 +7,7 @@ import { IconDownload, IconRefresh, IconSettings, IconClose, IconCheck, IconTras
 import { latestVersion, updateAvailable } from '../updateCheck'
 import { visibleAgents } from '../settings'
 import { agentLabel } from '../agentMeta'
-import { activeHostId, hosts } from '../hostState'
+import { activeHostId, activeHost, hosts } from '../hostState'
 
 type ProjState = 'pinned' | 'sunk'
 
@@ -35,8 +35,14 @@ const emit = defineEmits<{
 }>()
 
 const agentName = computed(() => agentLabel(props.agent))
+// 连接远程主机时，把该主机探测到的 agent 自动加入切换条（不依赖用户全局设置里是否启用）。
+const hostAgents = computed<Agent[]>(() => {
+  if (!activeHostId.value || !activeHost.value) return []
+  return (activeHost.value.agents as Agent[]).filter((a) => !visibleAgents.value.includes(a))
+})
+const allAgentOptions = computed<Agent[]>(() => [...visibleAgents.value, ...hostAgents.value])
 // 3 个及以上 agent 时分段控件放不下 icon+文字 —— 收成纯图标，名字挪进 tooltip。
-const switcherIconsOnly = computed(() => visibleAgents.value.length > 2)
+const switcherIconsOnly = computed(() => allAgentOptions.value.length > 2)
 
 function prefKey(p: ProjectInfo): string {
   return `${props.agent}::${p.dirName}`
@@ -447,12 +453,12 @@ defineExpose({ exitSelect })
         </button>
       </div>
       <div
-        v-if="visibleAgents.length > 1"
+        v-if="allAgentOptions.length > 1"
         class="agent-switch"
         :class="{ 'icons-only': switcherIconsOnly }"
       >
         <button
-          v-for="a in visibleAgents"
+          v-for="a in allAgentOptions"
           :key="a"
           :class="{ active: agent === a }"
           v-tooltip="switcherIconsOnly ? agentLabel(a) : ''"
