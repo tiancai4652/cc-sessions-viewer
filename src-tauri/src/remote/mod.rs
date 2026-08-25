@@ -92,20 +92,40 @@ fn proxy_env() -> &'static Mutex<HashMap<String, String>> {
     PROXY_ENV.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 连接时捕获代理变量（http_proxy/https_proxy/no_proxy/…），
+/// 连接时从用户 rc 环境捕获差异化变量（PATH、代理、API key 等一切用户自定义的 env），
 /// 拼成 `export K=V; ...` 前缀缓存，供 spawn 命令注入。
-/// 直接 grep rc 文件里的字面 `export` 行（快、不 source 慢速 rc）；找不全再回退
-/// 完整 rc 环境里 `env | grep -i proxy`。
-pub fn resolve_proxy_env(host_id: &str, client: &ssh::SshClient) {
-    let fast = client
-        .run("grep -hE '^[[:space:]]*export[[:space:]]+(http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|all_proxy)=' ~/.bashrc ~/.profile 2>/dev/null")
+/// 这样远程终端就像正常 ssh 登录一样拥有用户的完整 shell 环境，无需 app 针对性猜
+/// 哪些变量重要（之前只抓了 proxy，不够通用）。
+pub fn resolve_rc_env(host_id: &str, client: &ssh::SshClient) {
+    // 注意：rc 可能把 $HOME/.local/bin 加进 PATH，那里常有叫 `env` 的脚本会遮蔽系统
+    // /usr/bin/env，所以用 printenv（可靠）。
+    let base = client.run("printenv | sort").unwrap_or_default();
+    let full = client
+        .run("PS1='$ '; . ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null; printenv | sort")
         .unwrap_or_default();
-    let mut exports = parse_proxy_exports(&fast);
-    if exports.is_empty() {
-        let slow = client
-            .run(". ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null; env | grep -i proxy")
-            .unwrap_or_default();
-        exports = parse_proxy_exports(&slow);
+    let base_map: HashMap<&str, &str> = base
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k, v))
+        .collect();
+    let mut exports = Vec::new();
+    for line in full.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        // 跳过 volatile 系统变量（每次会话不同）和不可导出的 meta 变量。
+        if matches!(k, "SHLVL" | "PWD" | "OLDPWD" | "_" | "SHELL" | "BASH" | "BASH_ALIASES" | "BASH_ARGC" | "BASH_ARGV" | "BASH_CMDS" | "BASH_SOURCE" | "BASH_VERSINFO" | "BASH_VERSION" | "DIRSTACK" | "EUID" | "GROUPS" | "HOSTNAME" | "HOSTTYPE" | "IFS" | "LINENO" | "MACHTYPE" | "OPTERR" | "OPTIND" | "OSTYPE" | "PIPESTATUS" | "PPID" | "PS1" | "PS2" | "PS3" | "PS4" | "SECONDS" | "TMOUT" | "UID") {
+            continue;
+        }
+        // 和默认 ssh 环境相同则跳过（用户没改过这个变量）。
+        let base_val = base_map.get(k).copied().unwrap_or("");
+        if v == base_val {
+            continue;
+        }
+        exports.push(format!("{k}={}", shell_quote(v)));
     }
     if exports.is_empty() {
         return;
@@ -115,29 +135,8 @@ pub fn resolve_proxy_env(host_id: &str, client: &ssh::SshClient) {
     }
 }
 
-fn parse_proxy_exports(out: &str) -> Vec<String> {
-    let mut exports = Vec::new();
-    for line in out.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("export") else {
-            continue;
-        };
-        let rest = rest.trim();
-        let Some((k, v)) = rest.split_once('=') else {
-            continue;
-        };
-        let k = k.trim().to_string();
-        let v = v.trim().to_string();
-        if k.is_empty() || v.is_empty() {
-            continue;
-        }
-        exports.push(format!("{k}={}", shell_quote(&v)));
-    }
-    exports
-}
-
-/// spawn 前需要注入的代理环境前缀（`export A=B; export C=D; `）。
-pub fn proxy_env_prefix(host_id: &str) -> String {
+/// spawn 前需要注入的用户环境前缀（`export A=B; export C=D; `）。
+pub fn rc_env_prefix(host_id: &str) -> String {
     proxy_env()
         .lock()
         .ok()
@@ -252,8 +251,8 @@ pub fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnec
     // 解析所有已探测 agent 的 CLI 绝对路径并缓存 —— spawn 新终端时直接复用，
     // 不再每次跑昂贵的 rc_bootstrap（conda init + activate 约 1.9s）。
     resolve_agent_bins(&host.id, client.as_ref(), &agents);
-    // 捕获代理环境变量（http_proxy/https_proxy/…），spawn 新终端时注入。
-    resolve_proxy_env(&host.id, client.as_ref());
+    // 捕获用户 rc 环境的差异化变量（PATH / 代理 / API key 等），spawn 新终端时注入。
+    resolve_rc_env(&host.id, client.as_ref());
 
     connections()
         .lock()

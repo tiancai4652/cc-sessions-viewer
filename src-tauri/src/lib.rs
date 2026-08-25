@@ -1534,8 +1534,8 @@ fn remote_spawn_command(
     } else {
         command.to_posix_shell()
     };
-    // 注入用户 rc 里的代理环境（http_proxy/https_proxy），否则新终端里 CLI 连不上 API。
-    let proxy = remote::proxy_env_prefix(host_id);
+    // 注入用户 rc 里配置的环境（PATH/代理/API key…），否则新终端里 CLI 找不到、连不上。
+    let proxy = remote::rc_env_prefix(host_id);
     let cd = format!("cd {} && ", crate::agent_command::posix_quote(cwd));
     let remote_cmd = if bin.is_some() {
         format!("{proxy}{cd}{cli}")
