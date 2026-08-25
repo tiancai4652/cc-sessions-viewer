@@ -355,7 +355,7 @@ impl SessionSource for HostSource {
         if root.is_empty() {
             return Err("此 agent 暂不支持远程浏览".into());
         }
-        let out = self.ssh(&format!("ls -d {root}/\"*/ 2>/dev/null"))?;
+        let out = self.ssh(&format!("ls -d \"{root}\"/*/ 2>/dev/null"))?;
         let mut projects = Vec::new();
         for line in out.lines() {
             let dir = line.trim_end_matches('/');

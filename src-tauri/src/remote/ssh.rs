@@ -41,14 +41,18 @@ impl SshClient {
     }
 
     /// 执行一条远程 shell 命令，返回 stdout（UTF-8）。
-    /// 命令会在远端以 `sh -lc <cmd>` 方式执行，`~` 等 shell 特性正常展开。
+    /// 命令在远端以 `sh -lc <cmd>` 方式执行，`~` 等 shell 特性正常展开。
+    ///
+    /// 注意：`sh -lc` 和命令必须作为**单个 argv** 传给 ssh —— ssh 会把所有 argv 用空格
+    /// 拼接后再交给远程登录 shell 重新解析，拆成多个参数会丢失命令内的引号 / `$HOME`
+    /// 等转义，导致探测、find、sqlite3 全部静默失败（exit 0 但输出为空）。
     pub fn run(&self, shell_cmd: &str) -> Result<String, String> {
         let mut cmd = Command::new("ssh");
         cmd.arg("-o").arg("BatchMode=yes");
         cmd.arg("-o").arg("ConnectTimeout=10");
         cmd.arg("-o").arg(format!("ControlPath={}", self.control_path));
         cmd.arg(&self.target);
-        cmd.arg("sh").arg("-lc").arg(shell_cmd);
+        cmd.arg(format!("sh -lc {}", shell_quote(shell_cmd)));
         cmd.stdin(Stdio::null());
         let output = cmd
             .output()

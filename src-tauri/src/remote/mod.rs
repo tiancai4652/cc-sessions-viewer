@@ -121,7 +121,7 @@ pub fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnec
         }
         let root = agent_root(name);
         if !root.is_empty() {
-            if let Ok(out) = client.run(&format!("ls -d {root}/\"*/ 2>/dev/null | head -1")) {
+            if let Ok(out) = client.run(&format!("ls -d \"{root}\"/*/ 2>/dev/null | head -1")) {
                 if !out.trim().is_empty() {
                     agents.push(name.to_string());
                 }
