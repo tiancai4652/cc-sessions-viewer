@@ -9,6 +9,10 @@ const emit = defineEmits<{
   (e: 'cancel'): void
 }>()
 
+const props = defineProps<{
+  show: boolean
+}>()
+
 const currentPath = ref('')
 const entries = ref<RemoteDirEntry[]>([])
 const loading = ref(false)
@@ -48,7 +52,7 @@ function goUp() {
 
 <template>
   <Transition name="fade">
-    <div class="app-overlay" @click.self="emit('cancel')">
+    <div v-if="show" class="app-overlay" @click.self="emit('cancel')">
       <div class="modal host-modal folder-picker">
         <h3>{{ t('sidebar.addFolderRemote') }}</h3>
 
