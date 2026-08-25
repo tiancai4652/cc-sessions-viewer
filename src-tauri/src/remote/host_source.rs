@@ -53,6 +53,17 @@ impl HostSource {
         self.client.run(cmd)
     }
 
+    /// 把 `$HOME/...` 之类的 shell 变量路径展开成远程绝对路径。
+    /// SessionMeta.path 会被 `cat <path>` 单引号引用，里面留变量不会展开，必须先解析成绝对路径。
+    fn resolve_root(&self, expr: &str) -> Result<String, String> {
+        let out = self.ssh(&format!("echo {expr}"))?;
+        let abs = out.trim().to_string();
+        if abs.is_empty() {
+            return Err(format!("无法解析远程路径: {expr}"));
+        }
+        Ok(abs)
+    }
+
     fn sqlite(&self, sql: &str) -> Result<Vec<Value>, String> {
         self.client.sqlite(opencode_db_expr(), sql)
     }
@@ -163,9 +174,10 @@ impl HostSource {
         _include_archived: bool,
     ) -> Result<SessionPage, String> {
         // 遍历 ~/.codex/sessions 下所有 rollout，首行 session_meta 里 payload.cwd == project
-        let root = agent_root("codex");
+        // root 必须解析成绝对路径：SessionMeta.path 会被 cat 时单引号包住，留着 $HOME 不展开会找不到文件。
+        let root = self.resolve_root(agent_root("codex"))?;
         let files = self.ssh(&format!("find {root} -name 'rollout-*.jsonl' 2>/dev/null"))?;
-        let mut matched: Vec<(String, u64, u64)> = Vec::new(); // (id, mtime_ms, size)
+        let mut matched: Vec<(String, u64, u64, String)> = Vec::new(); // (id, mtime_ms, size, path)
         for f in files.lines() {
             let f = f.trim();
             if f.is_empty() {
@@ -196,7 +208,7 @@ impl HostSource {
             let sp: Vec<&str> = stat.trim().split('\t').collect();
             let mtime = sp.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1000;
             let size = sp.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            matched.push((id, mtime, size));
+            matched.push((id, mtime, size, f.to_string()));
         }
         matched.sort_by_key(|m| std::cmp::Reverse(m.1));
         let total = matched.len();
@@ -204,9 +216,8 @@ impl HostSource {
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(id, mtime, size)| {
+            .map(|(id, mtime, size, path)| {
                 let file_name = format!("{id}.jsonl");
-                let path = format!("{root}/{file_name}");
                 SessionMeta {
                     id: id.clone(),
                     file_name,
