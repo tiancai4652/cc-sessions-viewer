@@ -92,6 +92,7 @@ const ExportHistoryView = defineAsyncComponent(() => import('./views/ExportHisto
 const PricingView = defineAsyncComponent(() => import('./views/PricingView.vue'))
 import ProjectContextMenu from './modals/ProjectContextMenu.vue'
 import WorktreeModal from './modals/WorktreeModal.vue'
+import PathPromptModal from './modals/PathPromptModal.vue'
 import {
   clearPendingLiveNotification,
   enqueueLiveNotification,
@@ -788,6 +789,7 @@ interface WorktreeModalState {
 }
 const worktreeModal = ref<WorktreeModalState>({ show: false, projectPath: '', value: '' })
 const creatingWorktree = ref(false)
+const pathPromptModal = ref(false)
 
 function openWorktreeModal(p: ProjectInfo) {
   worktreeModal.value = { show: true, projectPath: p.displayPath, value: '' }
@@ -1519,11 +1521,9 @@ async function addBookmarkByPath(path: string) {
 }
 
 async function addBookmark() {
-  // 远程主机没有本机文件夹选择器 —— 让用户输入服务器上的绝对路径。
+  // 远程主机没有本机文件夹选择器 —— 弹窗让用户输入服务器上的绝对路径。
   if (activeHostId.value) {
-    const path = window.prompt(t('sidebar.addFolderRemoteHint'))
-    if (!path) return
-    await addBookmarkByPath(path.trim())
+    pathPromptModal.value = true
     return
   }
   const { open } = await import('@tauri-apps/plugin-dialog')
@@ -1532,6 +1532,12 @@ async function addBookmark() {
   const path = typeof selected === 'string' ? selected : selected[0]
   if (!path) return
   await addBookmarkByPath(path)
+}
+
+/** 远程书签路径弹窗确认。 */
+async function onPathPromptConfirm(p: string) {
+  pathPromptModal.value = false
+  await addBookmarkByPath(p)
 }
 
 
@@ -4662,6 +4668,12 @@ provide<PaneActions>(PaneActionsKey, {
       :project-path="worktreeModal.projectPath"
       @confirm="confirmCreateWorktree"
       @cancel="worktreeModal.show = false"
+    />
+
+    <PathPromptModal
+      :show="pathPromptModal"
+      @confirm="onPathPromptConfirm"
+      @cancel="pathPromptModal = false"
     />
 
     <!-- btw 侧聊浮框（右上角可拖动；Teleport 到 body，与主视图层无关） -->

@@ -83,6 +83,69 @@ pub fn agent_bin(host_id: &str, agent: &str) -> Option<String> {
         .cloned()
 }
 
+/// 已捕获的远程代理环境变量前缀缓存（host_id → `export http_proxy=...; ...`）。
+/// 用户常用 `~/.bashrc` 里的代理让远程 CLI 走本机隧道，spawn 时必须带上，否则
+/// 新终端里的 opencode 等连不上 API 端点。
+static PROXY_ENV: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn proxy_env() -> &'static Mutex<HashMap<String, String>> {
+    PROXY_ENV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 连接时捕获代理变量（http_proxy/https_proxy/no_proxy/…），
+/// 拼成 `export K=V; ...` 前缀缓存，供 spawn 命令注入。
+/// 直接 grep rc 文件里的字面 `export` 行（快、不 source 慢速 rc）；找不全再回退
+/// 完整 rc 环境里 `env | grep -i proxy`。
+pub fn resolve_proxy_env(host_id: &str, client: &ssh::SshClient) {
+    let fast = client
+        .run("grep -hE '^[[:space:]]*export[[:space:]]+(http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|all_proxy)=' ~/.bashrc ~/.profile 2>/dev/null")
+        .unwrap_or_default();
+    let mut exports = parse_proxy_exports(&fast);
+    if exports.is_empty() {
+        let slow = client
+            .run(". ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null; env | grep -i proxy")
+            .unwrap_or_default();
+        exports = parse_proxy_exports(&slow);
+    }
+    if exports.is_empty() {
+        return;
+    }
+    if let Ok(mut m) = proxy_env().lock() {
+        m.insert(host_id.to_string(), exports.join("; "));
+    }
+}
+
+fn parse_proxy_exports(out: &str) -> Vec<String> {
+    let mut exports = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("export") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some((k, v)) = rest.split_once('=') else {
+            continue;
+        };
+        let k = k.trim().to_string();
+        let v = v.trim().to_string();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        exports.push(format!("{k}={}", shell_quote(&v)));
+    }
+    exports
+}
+
+/// spawn 前需要注入的代理环境前缀（`export A=B; export C=D; `）。
+pub fn proxy_env_prefix(host_id: &str) -> String {
+    proxy_env()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(host_id).cloned())
+        .map(|s| format!("{s}; "))
+        .unwrap_or_default()
+}
+
 // ---- hosts.json 读写 ----
 
 fn hosts_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -189,6 +252,8 @@ pub fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnec
     // 解析所有已探测 agent 的 CLI 绝对路径并缓存 —— spawn 新终端时直接复用，
     // 不再每次跑昂贵的 rc_bootstrap（conda init + activate 约 1.9s）。
     resolve_agent_bins(&host.id, client.as_ref(), &agents);
+    // 捕获代理环境变量（http_proxy/https_proxy/…），spawn 新终端时注入。
+    resolve_proxy_env(&host.id, client.as_ref());
 
     connections()
         .lock()

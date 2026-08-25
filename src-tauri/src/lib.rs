@@ -1534,11 +1534,13 @@ fn remote_spawn_command(
     } else {
         command.to_posix_shell()
     };
+    // 注入用户 rc 里的代理环境（http_proxy/https_proxy），否则新终端里 CLI 连不上 API。
+    let proxy = remote::proxy_env_prefix(host_id);
     let cd = format!("cd {} && ", crate::agent_command::posix_quote(cwd));
     let remote_cmd = if bin.is_some() {
-        format!("{cd}{cli}")
+        format!("{proxy}{cd}{cli}")
     } else {
-        format!("{}{cd}{cli}", remote::rc_bootstrap())
+        format!("{proxy}{}{cd}{cli}", remote::rc_bootstrap())
     };
     let target = remote::host_target(host_id)?;
     Ok(AgentCommand::new("ssh")
