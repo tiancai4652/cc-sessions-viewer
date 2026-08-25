@@ -976,6 +976,7 @@ fn pty_spawn(
         let command = AgentCommand::new("ssh")
             .arg("-o")
             .arg("BatchMode=yes")
+            .arg("-t")
             .arg(&target)
             .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
         // 本地 PTY 在用户 home 下启动 ssh；cd 已进远端 shell 命令。
@@ -1052,6 +1053,7 @@ fn pty_spawn_new(
         let command = AgentCommand::new("ssh")
             .arg("-o")
             .arg("BatchMode=yes")
+            .arg("-t")
             .arg(&target)
             .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
@@ -1430,6 +1432,7 @@ fn resume_session(
         let command = AgentCommand::new("ssh")
             .arg("-o")
             .arg("BatchMode=yes")
+            .arg("-t")
             .arg(&target)
             .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
@@ -1478,6 +1481,7 @@ fn new_session(
         let command = AgentCommand::new("ssh")
             .arg("-o")
             .arg("BatchMode=yes")
+            .arg("-t")
             .arg(&target)
             .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
