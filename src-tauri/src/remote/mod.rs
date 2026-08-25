@@ -35,6 +35,54 @@ fn connections() -> &'static Mutex<HashMap<String, Arc<ssh::SshClient>>> {
     CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 已解析的远程 agent CLI 二进制路径缓存（host_id → agent → 绝对路径）。
+/// 连接时解析一次，后续 spawn 时直接用绝对路径，跳过昂贵的 rc_bootstrap。
+static BIN_PATHS: OnceLock<Mutex<HashMap<String, HashMap<String, String>>>> = OnceLock::new();
+
+fn bin_paths() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
+    BIN_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 连接时解析所有探测到的 agent 的 CLI 二进制绝对路径并缓存。
+/// 只需跑一次，后续 spawn 新终端/PTY 不再需要 rc_bootstrap。
+/// 优先默认 PATH + 常见自定义安装目录（快，~100ms）；找不到才回退 rc_bootstrap
+/// （conda init + activate 约 2s，只在少见布局下触发）。
+pub fn resolve_agent_bins(host_id: &str, client: &ssh::SshClient, agents: &[String]) {
+    let mut map = HashMap::new();
+    for a in agents {
+        let fast = format!(
+            "command -v {a} 2>/dev/null || \
+             for d in \"$HOME/.local/bin\" \"$HOME/.opencode/bin\" \"$HOME/.grok/bin\" \
+                        \"$HOME/.codex/bin\" \"$HOME/.claude/local\" \"/usr/local/bin\" \"/usr/bin\"; do \
+               [ -x \"$d/{a}\" ] && echo \"$d/{a}\" && break; \
+             done"
+        );
+        let mut path = client.run(&fast).ok().map(|o| o.trim().to_string()).filter(|p| !p.is_empty());
+        if path.is_none() {
+            // 兜底：完整用户 shell 环境里找（慢）。
+            let slow = format!(". ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null; command -v {a}");
+            path = client.run(&slow).ok().map(|o| o.trim().to_string()).filter(|p| !p.is_empty());
+        }
+        if let Some(p) = path {
+            map.insert(a.clone(), p);
+        }
+    }
+    if let Ok(mut m) = bin_paths().lock() {
+        m.insert(host_id.to_string(), map);
+    }
+}
+
+/// 返回已解析的远程 agent CLI 二进制路径（如 `/root/.opencode/bin/opencode`）。
+/// 未缓存时返回 None，调用方回退到 rc_bootstrap + 裸命令名。
+pub fn agent_bin(host_id: &str, agent: &str) -> Option<String> {
+    bin_paths()
+        .lock()
+        .ok()?
+        .get(host_id)?
+        .get(agent)
+        .cloned()
+}
+
 // ---- hosts.json 读写 ----
 
 fn hosts_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -137,6 +185,10 @@ pub fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnec
             let _ = save_hosts(&app, &hosts);
         }
     }
+
+    // 解析所有已探测 agent 的 CLI 绝对路径并缓存 —— spawn 新终端时直接复用，
+    // 不再每次跑昂贵的 rc_bootstrap（conda init + activate 约 1.9s）。
+    resolve_agent_bins(&host.id, client.as_ref(), &agents);
 
     connections()
         .lock()

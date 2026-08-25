@@ -964,21 +964,8 @@ fn pty_spawn(
         let source = agents::source(&agent)?;
         let cli = source
             .resume_command(&session_id, &path)
-            .with_extra_args(&extra_args)
-            .to_posix_shell();
-        let remote_cmd = format!(
-            "{} cd {} && {}",
-            remote::rc_bootstrap(),
-            crate::agent_command::posix_quote(&cwd),
-            cli
-        );
-        let target = remote::host_target(host_id)?;
-        let command = AgentCommand::new("ssh")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-t")
-            .arg(&target)
-            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
+            .with_extra_args(&extra_args);
+        let command = remote_spawn_command(host_id, &agent, &cwd, cli)?;
         // 本地 PTY 在用户 home 下启动 ssh；cd 已进远端 shell 命令。
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
         return pty::spawn(
@@ -1041,21 +1028,8 @@ fn pty_spawn_new(
         let source = agents::source(&agent)?;
         let cli = source
             .new_session_command()
-            .with_extra_args(&extra_args)
-            .to_posix_shell();
-        let remote_cmd = format!(
-            "{} cd {} && {}",
-            remote::rc_bootstrap(),
-            crate::agent_command::posix_quote(&cwd),
-            cli
-        );
-        let target = remote::host_target(host_id)?;
-        let command = AgentCommand::new("ssh")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-t")
-            .arg(&target)
-            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
+            .with_extra_args(&extra_args);
+        let command = remote_spawn_command(host_id, &agent, &cwd, cli)?;
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
         return pty::spawn(
             app,
@@ -1420,21 +1394,8 @@ fn resume_session(
         let source = agents::source(&agent)?;
         let cli = source
             .resume_command(&session_id, &path)
-            .with_extra_args(&extra_args)
-            .to_posix_shell();
-        let remote_cmd = format!(
-            "{} cd {} && {}",
-            remote::rc_bootstrap(),
-            crate::agent_command::posix_quote(&cwd),
-            cli
-        );
-        let target = remote::host_target(host_id)?;
-        let command = AgentCommand::new("ssh")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-t")
-            .arg(&target)
-            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
+            .with_extra_args(&extra_args);
+        let command = remote_spawn_command(host_id, &agent, &cwd, cli)?;
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
         return spawn_terminal(&command, &local_cwd, &terminal_app);
     }
@@ -1469,21 +1430,8 @@ fn new_session(
         let source = agents::source(&agent)?;
         let cli = source
             .new_session_command()
-            .with_extra_args(&extra_args)
-            .to_posix_shell();
-        let remote_cmd = format!(
-            "{} cd {} && {}",
-            remote::rc_bootstrap(),
-            crate::agent_command::posix_quote(&cwd),
-            cli
-        );
-        let target = remote::host_target(host_id)?;
-        let command = AgentCommand::new("ssh")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-t")
-            .arg(&target)
-            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
+            .with_extra_args(&extra_args);
+        let command = remote_spawn_command(host_id, &agent, &cwd, cli)?;
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
         return spawn_terminal(&command, &local_cwd, &terminal_app);
     }
@@ -1541,6 +1489,36 @@ fn create_terminal_script(tab_name: &str, shell_cmd: &str) -> Result<String, Str
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("Failed to set permissions: {e}"))?;
     Ok(path.to_string_lossy().to_string())
+}
+
+/// 构造远程 spawn 的 ssh 命令。
+/// 优先用 host_connect 时解析好的 CLI 绝对路径（跳过 rc_bootstrap 里 conda init +
+/// activate 等 ~1.9s 开销）；未解析到时回退 rc_bootstrap + 裸命令名。
+fn remote_spawn_command(
+    host_id: &str,
+    agent: &str,
+    cwd: &str,
+    command: AgentCommand,
+) -> Result<AgentCommand, String> {
+    let bin = remote::agent_bin(host_id, agent);
+    let cli = if let Some(b) = &bin {
+        command.with_program(b.clone()).to_posix_shell()
+    } else {
+        command.to_posix_shell()
+    };
+    let cd = format!("cd {} && ", crate::agent_command::posix_quote(cwd));
+    let remote_cmd = if bin.is_some() {
+        format!("{cd}{cli}")
+    } else {
+        format!("{}{cd}{cli}", remote::rc_bootstrap())
+    };
+    let target = remote::host_target(host_id)?;
+    Ok(AgentCommand::new("ssh")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-t")
+        .arg(target)
+        .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd))))
 }
 
 fn spawn_terminal(command: &AgentCommand, cwd: &str, _terminal_app: &str) -> Result<(), String> {
