@@ -433,6 +433,14 @@ pub fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// 远程非交互 shell（`sh -lc`）不会自动 source `~/.bashrc`——`~/.profile` 里通常只在
+/// `$BASH` 下才 source 它。用户自定义安装的 agent CLI（如 opencode 装在
+/// `~/.opencode/bin`，PATH 加在 `.bashrc`）因此找不到。spawn 交互式 CLI 前先显式加载
+/// 用户的 rc 环境。数据读取类命令（find/sqlite3 等）不需要，别加。
+pub fn rc_bootstrap() -> &'static str {
+    ". ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null;"
+}
+
 fn shell_quote(s: &str) -> String {
     posix_quote(s)
 }

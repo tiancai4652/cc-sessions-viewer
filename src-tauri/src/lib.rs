@@ -966,7 +966,12 @@ fn pty_spawn(
             .resume_command(&session_id, &path)
             .with_extra_args(&extra_args)
             .to_posix_shell();
-        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let remote_cmd = format!(
+            "{} cd {} && {}",
+            remote::rc_bootstrap(),
+            crate::agent_command::posix_quote(&cwd),
+            cli
+        );
         let target = remote::host_target(host_id)?;
         let command = AgentCommand::new("ssh")
             .arg("-o")
@@ -1037,7 +1042,12 @@ fn pty_spawn_new(
             .new_session_command()
             .with_extra_args(&extra_args)
             .to_posix_shell();
-        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let remote_cmd = format!(
+            "{} cd {} && {}",
+            remote::rc_bootstrap(),
+            crate::agent_command::posix_quote(&cwd),
+            cli
+        );
         let target = remote::host_target(host_id)?;
         let command = AgentCommand::new("ssh")
             .arg("-o")
@@ -1410,15 +1420,18 @@ fn resume_session(
             .resume_command(&session_id, &path)
             .with_extra_args(&extra_args)
             .to_posix_shell();
-        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let remote_cmd = format!(
+            "{} cd {} && {}",
+            remote::rc_bootstrap(),
+            crate::agent_command::posix_quote(&cwd),
+            cli
+        );
         let target = remote::host_target(host_id)?;
         let command = AgentCommand::new("ssh")
             .arg("-o")
             .arg("BatchMode=yes")
             .arg(&target)
-            .arg("sh")
-            .arg("-lc")
-            .arg(&remote_cmd);
+            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
         return spawn_terminal(&command, &local_cwd, &terminal_app);
     }
@@ -1455,15 +1468,18 @@ fn new_session(
             .new_session_command()
             .with_extra_args(&extra_args)
             .to_posix_shell();
-        let remote_cmd = format!("cd {} && {}", crate::agent_command::posix_quote(&cwd), cli);
+        let remote_cmd = format!(
+            "{} cd {} && {}",
+            remote::rc_bootstrap(),
+            crate::agent_command::posix_quote(&cwd),
+            cli
+        );
         let target = remote::host_target(host_id)?;
         let command = AgentCommand::new("ssh")
             .arg("-o")
             .arg("BatchMode=yes")
             .arg(&target)
-            .arg("sh")
-            .arg("-lc")
-            .arg(&remote_cmd);
+            .arg(format!("sh -lc {}", remote::posix_quote(&remote_cmd)));
         let local_cwd = crate::util::home().to_string_lossy().into_owned();
         return spawn_terminal(&command, &local_cwd, &terminal_app);
     }
