@@ -5,7 +5,7 @@ import { agentLabel, agentSupports } from './agentMeta'
 import * as api from './api'
 import { shortName } from './format'
 import { t } from './i18n'
-import { activeHostId, setActiveHost, refreshHosts, setHostForAgent, hostForAgent } from './hostState'
+import { activeHostId, setActiveHost, refreshHosts, setHostForAgent, hostForAgent, hosts } from './hostState'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   resetSettings,
@@ -388,7 +388,10 @@ const activeTuiByProject = new Map<string, { uiId?: number; sessionPath: string;
 const activeViewByProject = new Map<string, { viewUiId: number | null; wasTui: boolean }>()
 // 每个 agent 上次停留的项目 —— 左侧切 agent 再切回来时直接恢复到该项目（含其活跃 tab），
 // 而不是回到欢迎页要求再点一次。undefined / null 表示上次停在欢迎页。
-const lastDirByAgent = new Map<Agent, string | null>()
+const lastDirByAgent = new Map<string, string | null>()
+function agentHostKey(agent: Agent, hostId: string | null = activeHostId.value): string {
+  return `${hostId ?? 'local'}:${agent}`
+}
 const viewKey = (a: string, dir: string) => a + ' ' + dir
 const hydratingSavedTabs = new Set<string>()
 function persistTuiMap() {
@@ -1364,14 +1367,15 @@ async function installWindowClosePrompt() {
 
 // ---------- 数据加载 ----------
 function keepExistingProjectOrder(next: ProjectInfo[]): ProjectInfo[] {
-  const byDirName = new Map(next.map((project) => [project.dirName, project]))
+  const projKey = (p: ProjectInfo) => `${p.hostId ?? ''}:${p.dirName}`
+  const byKey = new Map(next.map((project) => [projKey(project), project]))
   const retained = projects.value.flatMap((project) => {
-    const replacement = byDirName.get(project.dirName)
+    const replacement = byKey.get(projKey(project))
     if (!replacement) return []
-    byDirName.delete(project.dirName)
+    byKey.delete(projKey(project))
     return [replacement]
   })
-  return [...byDirName.values(), ...retained]
+  return [...byKey.values(), ...retained]
 }
 
 function applyProjects(next: ProjectInfo[], preserveExistingOrder = false) {
@@ -1381,10 +1385,24 @@ function applyProjects(next: ProjectInfo[], preserveExistingOrder = false) {
 
 async function loadProjects(options: { preserveExistingOrder?: boolean } = {}) {
   try {
-    applyProjects(
-      await api.listProjects(agent.value, sessionListOptions()),
-      options.preserveExistingOrder,
+    const opts = sessionListOptions()
+    // 同时加载本机 + 已配置远程主机的项目，按 hostId 打标签，侧边栏分组显示。
+    const local = await api.listProjects(agent.value, opts, null)
+    const remoteHosts = hosts.value.filter(
+      (h) => h.agents.includes(agent.value) || activeHostId.value === h.id,
     )
+    const remoteLists = await Promise.allSettled(
+      remoteHosts.map((h) => api.listProjects(agent.value, opts, h.id)),
+    )
+    const merged: ProjectInfo[] = [
+      ...local.map((p) => ({ ...p, hostId: null })),
+      ...remoteLists.flatMap((r, i) =>
+        r.status === 'fulfilled'
+          ? r.value.map((p) => ({ ...p, hostId: remoteHosts[i].id }))
+          : [],
+      ),
+    ]
+    applyProjects(merged, options.preserveExistingOrder)
   } catch (e) {
     notify(t('toast.loadProjectsFail', { e: String(e) }), true)
     projects.value = []
@@ -1595,19 +1613,19 @@ function rememberActiveNav() {
   persistTuiMap()
 }
 
-function switchAgent(a: Agent) {
+async function switchAgent(a: Agent) {
   if (agent.value === a) return
-  // 离开当前 agent 前，记下它停在哪个项目 + 该项目活跃的 tab，切回来好原样恢复。
   rememberActiveNav()
-  lastDirByAgent.set(agent.value, activeDir.value)
-  // 记住当前 agent 所在的主机，再切回目标 agent 记忆的主机。
+  lastDirByAgent.set(agentHostKey(agent.value), activeDir.value)
   setHostForAgent(agent.value, activeHostId.value)
   agent.value = a
   const targetHost = hostForAgent(a)
   if (targetHost !== activeHostId.value) {
-    void setActiveHost(targetHost).then((err) => {
-      if (err && targetHost !== null) notify(t('host.error.connect', { err }), true)
-    })
+    const err = await setActiveHost(targetHost)
+    if (err && targetHost !== null) {
+      notify(t('host.error.connect', { err }), true)
+      return
+    }
   }
   activeDir.value = null
   sessions.value = []
@@ -1625,7 +1643,7 @@ function switchAgent(a: Agent) {
   // 不等 loadProjects 回来 —— codex 的项目扫描慢，先闪一下欢迎页很明显。selectProject
   // 拉会话走 listSessions，本就不依赖项目列表；loadProjects 并行跑，回来后仅在记的项目
   // 确实已不存在时才回落欢迎页。
-  const lastDir = lastDirByAgent.get(a)
+  const lastDir = lastDirByAgent.get(agentHostKey(a, hostForAgent(a)))
   if (lastDir) selectProject(lastDir)
   loadProjects().then(() => {
     if (agent.value !== a) return
@@ -1642,7 +1660,7 @@ async function switchHost(id: string | null) {
   if (activeHostId.value === id) return
   // 离开当前数据源前，记住停在哪个项目 + 活跃 tab（按 host+agent 记，别串台）。
   rememberActiveNav()
-  if (activeHostId.value) lastDirByAgent.set(agent.value, activeDir.value)
+  if (activeHostId.value) lastDirByAgent.set(agentHostKey(agent.value), activeDir.value)
   const err = await setActiveHost(id)
   if (err && id !== null) {
     notify(t('host.error.connect', { err }), true)
@@ -1660,6 +1678,20 @@ async function switchHost(id: string | null) {
   closeAllSideChats()
   closeAllCodexSideChats()
   await loadProjects()
+}
+
+/** 侧边栏项目点击入口：若项目在另一台主机上，先切主机再进入该项目。 */
+async function onSelectProject(dir: string, hostId?: string | null) {
+  const targetHost = hostId ?? null
+  if (targetHost !== activeHostId.value) {
+    const err = await setActiveHost(targetHost)
+    if (err && targetHost !== null) {
+      notify(t('host.error.connect', { err }), true)
+      return
+    }
+    setHostForAgent(agent.value, targetHost)
+  }
+  await selectProject(dir, { activateTerminal: true })
 }
 
 async function selectProject(dir: string, opts: { activateTerminal?: boolean } = {}) {
@@ -2042,7 +2074,7 @@ async function openHistorySession(rec: ExportRecord) {
   // 用 displayPath 反查真实 key（Claude 的 key 是编码目录名，Grok/Codex 通常就是 cwd）。
   if (agent.value !== rec.agent) {
     rememberActiveNav()
-    lastDirByAgent.set(agent.value, activeDir.value)
+    lastDirByAgent.set(agentHostKey(agent.value), activeDir.value)
     agent.value = rec.agent
   }
   showExportHistory.value = false
@@ -4159,7 +4191,7 @@ async function installTerminalTurnListeners() {
 function prepareDesktopPetAgent(targetAgent: Agent) {
   if (agent.value === targetAgent) return
   rememberActiveNav()
-  lastDirByAgent.set(agent.value, activeDir.value)
+  lastDirByAgent.set(agentHostKey(agent.value), activeDir.value)
   agent.value = targetAgent
   activeDir.value = null
   projects.value = []
@@ -4504,7 +4536,7 @@ provide<PaneActions>(PaneActionsKey, {
       :project-order="currentProjectOrder"
       :refreshing="refreshing"
       @switch-agent="switchAgent"
-      @select-project="(dir) => selectProject(dir, { activateTerminal: true })"
+      @select-project="onSelectProject"
       @context-menu="openCtxMenu"
       @open-settings="(tab) => { settingsTab = tab; showSettings = true }"
       @refresh="refreshAll"

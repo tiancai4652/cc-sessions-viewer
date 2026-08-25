@@ -1215,6 +1215,15 @@ body.is-sidebar-resizing {
   overflow-y: auto;
   padding: 6px 8px;
 }
+.proj-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 10px 8px 4px;
+  user-select: none;
+}
 .proj-item {
   position: relative;
   width: 100%;

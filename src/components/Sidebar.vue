@@ -23,7 +23,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'switch-agent', a: Agent): void
-  (e: 'select-project', dir: string): void
+  (e: 'select-project', dir: string, hostId?: string | null): void
   (e: 'context-menu', evt: MouseEvent, p: ProjectInfo): void
   (e: 'open-settings', tab?: 'general' | 'updates'): void
   (e: 'refresh'): void
@@ -60,10 +60,18 @@ function orderKey(p: ProjectInfo) {
 }
 
 const sortedProjects = computed(() => {
-  const inputIndex = new Map(props.projects.map((project, index) => [project.dirName, index]))
+  const inputIndex = new Map(props.projects.map((project, index) => [`${project.hostId ?? ''}:${project.dirName}`, index]))
   const orderIndex = new Map((props.projectOrder ?? []).map((dirName, index) => [dirName, index]))
   const indexOf = (project: ProjectInfo) => orderIndex.get(orderKey(project)) ?? Number.MAX_SAFE_INTEGER
+  // 本机在前，服务器按 hosts 列表顺序，各自内部再按原排序。
+  const hostRank = (project: ProjectInfo): number => {
+    if (!project.hostId) return 0
+    const i = hosts.value.findIndex((h) => h.id === project.hostId)
+    return i === -1 ? 1 : i + 1
+  }
   return [...props.projects].sort((a, b) => {
+    const hr = hostRank(a) - hostRank(b)
+    if (hr) return hr
     const rankDiff = projectGroupRank(a) - projectGroupRank(b)
     if (rankDiff) return rankDiff
     const orderDiff = indexOf(a) - indexOf(b)
@@ -72,7 +80,7 @@ const sortedProjects = computed(() => {
       const bookmarkDiff = Number(!(a.bookmarked && !a.sessionCount)) - Number(!(b.bookmarked && !b.sessionCount))
       if (bookmarkDiff) return bookmarkDiff
     }
-    return (inputIndex.get(a.dirName) ?? 0) - (inputIndex.get(b.dirName) ?? 0)
+    return (inputIndex.get(`${a.hostId ?? ''}:${a.dirName}`) ?? 0) - (inputIndex.get(`${b.hostId ?? ''}:${b.dirName}`) ?? 0)
   })
 })
 
@@ -125,6 +133,31 @@ const groupedEntries = computed<SidebarEntry[]>(() => {
   }
   return entries
 })
+
+/** 带主机分组头的展示列表（本机 / 每台服务器之间插入小节标题）。 */
+const displayEntries = computed<{ entry?: SidebarEntry; header?: string; key: string }[]>(() => {
+  const out: { entry?: SidebarEntry; header?: string; key: string }[] = []
+  let lastHost: string | null = null
+  for (const entry of groupedEntries.value) {
+    const h = entry.project.hostId ?? null
+    if (h !== lastHost || out.length === 0) {
+      out.push({ header: hostLabel(h), key: `hdr:${h ?? 'local'}` })
+      lastHost = h
+    }
+    out.push({ entry, key: `${h ?? 'local'}:${entry.project.dirName}` })
+  }
+  return out
+})
+
+function hostLabel(hostId?: string | null): string {
+  if (!hostId) return t('host.local')
+  const h = hosts.value.find((x) => x.id === hostId)
+  return h?.name ?? hostId
+}
+
+function entryIndex(entry: SidebarEntry): number {
+  return groupedEntries.value.indexOf(entry)
+}
 
 function pinColor(p: ProjectInfo): string {
   let h = 0
@@ -210,7 +243,7 @@ function onShortcutKeydown(e: KeyboardEvent) {
   const entry = groupedEntries.value[n - 1]
   if (!entry) return
   e.preventDefault()
-  emit('select-project', entry.project.dirName)
+  emit('select-project', entry.project.dirName, entry.project.hostId ?? null)
 }
 
 function onShortcutKeyup(e: KeyboardEvent) {
@@ -251,7 +284,7 @@ function onProjClick(p: ProjectInfo) {
     toggleSelect(p.dirName)
     return
   }
-  emit('select-project', p.dirName)
+  emit('select-project', p.dirName, p.hostId ?? null)
 }
 
 function onProjContextMenu(e: MouseEvent, p: ProjectInfo) {
@@ -535,67 +568,71 @@ defineExpose({ exitSelect })
     </div>
 
     <div class="proj-list">
-      <template v-for="(entry, index) in groupedEntries" :key="entry.project.dirName">
+      <template v-for="item in displayEntries" :key="item.key">
+        <div v-if="item.header" class="proj-group-label">{{ item.header }}</div>
+        <template v-else>
         <div
+          v-if="item.entry"
           class="proj-item"
           :class="{
-            active: activeDir === entry.project.dirName && !showTrash && !selecting,
-            missing: !entry.project.exists,
-            pinned: projStateOf(entry.project) === 'pinned',
-            sunk: projStateOf(entry.project) === 'sunk',
-            selected: selecting && selectedDirs.has(entry.project.dirName),
-            'wt-child': entry.kind === 'child',
-            dragging: draggingProject === entry.project.dirName,
-            'drop-before': dropTarget?.dirName === entry.project.dirName && !dropTarget.after,
-            'drop-after': dropTarget?.dirName === entry.project.dirName && dropTarget.after,
+            active: activeDir === item.entry.project.dirName && !showTrash && !selecting,
+            missing: !item.entry.project.exists,
+            pinned: projStateOf(item.entry.project) === 'pinned',
+            sunk: projStateOf(item.entry.project) === 'sunk',
+            selected: selecting && selectedDirs.has(item.entry.project.dirName),
+            'wt-child': item.entry.kind === 'child',
+            dragging: draggingProject === item.entry.project.dirName,
+            'drop-before': dropTarget?.dirName === item.entry.project.dirName && !dropTarget.after,
+            'drop-after': dropTarget?.dirName === item.entry.project.dirName && dropTarget.after,
           }"
-          :data-path="entry.project.displayPath"
-          :data-project-dir="entry.project.dirName"
-          :data-project-draggable="canDragProject(entry)"
-          v-tooltip:right="entry.project.exists ? entry.project.displayPath : entry.project.displayPath + t('proj.missing')"
-          @click="onProjClick(entry.project)"
-          @contextmenu="onProjContextMenu($event, entry.project)"
-          @pointerenter="hoveredProject = entry.project.dirName"
+          :data-path="item.entry.project.displayPath"
+          :data-project-dir="item.entry.project.dirName"
+          :data-project-draggable="canDragProject(item.entry)"
+          v-tooltip:right="item.entry.project.exists ? item.entry.project.displayPath : item.entry.project.displayPath + t('proj.missing')"
+          @click="onProjClick(item.entry.project)"
+          @contextmenu="onProjContextMenu($event, item.entry.project)"
+          @pointerenter="hoveredProject = item.entry.project.dirName"
           @pointerleave="hoveredProject = null"
         >
           <span
-            v-if="canDragProject(entry) && (hoveredProject === entry.project.dirName || draggingProject === entry.project.dirName)"
+            v-if="canDragProject(item.entry) && (hoveredProject === item.entry.project.dirName || draggingProject === item.entry.project.dirName)"
             class="proj-drag-handle"
             aria-hidden="true"
-            @pointerdown="onProjectPointerDown($event, entry)"
+            @pointerdown="onProjectPointerDown($event, item.entry)"
           >
             <svg viewBox="0 0 24 24">
               <path d="M8 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m6-14a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0" />
             </svg>
           </span>
-          <span v-if="selecting" class="proj-check" :class="{ checked: selectedDirs.has(entry.project.dirName) }">
-            <IconCheck v-if="selectedDirs.has(entry.project.dirName)" />
+          <span v-if="selecting" class="proj-check" :class="{ checked: selectedDirs.has(item.entry.project.dirName) }">
+            <IconCheck v-if="selectedDirs.has(item.entry.project.dirName)" />
           </span>
           <span
-            v-if="!selecting && projStateOf(entry.project) === 'pinned'"
+            v-if="!selecting && projStateOf(item.entry.project) === 'pinned'"
             class="pin-dot"
-            :style="{ background: pinColor(entry.project) }"
+            :style="{ background: pinColor(item.entry.project) }"
             :aria-label="t('proj.pin')"
           />
           <span
-            v-if="entry.kind === 'parent' && !selecting"
+            v-if="item.entry.kind === 'parent' && !selecting"
             class="wt-toggle"
-            @click.stop="toggleWorktreeCollapse(entry.project.dirName)"
+            @click.stop="toggleWorktreeCollapse(item.entry.project.dirName)"
           >
             <svg
               viewBox="0 0 16 16" width="12" height="12" fill="currentColor"
-              :class="{ collapsed: collapsedWorktrees.has(entry.project.dirName) }"
+              :class="{ collapsed: collapsedWorktrees.has(item.entry.project.dirName) }"
             >
               <path d="M5.5 3.5L10.5 8 5.5 12.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </span>
-          <IconGitBranch v-if="entry.kind === 'child'" class="wt-icon" />
+          <IconGitBranch v-if="item.entry.kind === 'child'" class="wt-icon" />
           <span class="proj-name">{{
-            entry.kind === 'child' ? entry.project.worktreeName ?? shortName(entry.project.displayPath) : shortName(entry.project.displayPath)
+            item.entry.kind === 'child' ? item.entry.project.worktreeName ?? shortName(item.entry.project.displayPath) : shortName(item.entry.project.displayPath)
           }}</span>
-          <span v-if="modHintDown && shortcutForIndex(index)" class="proj-shortcut">{{ shortcutForIndex(index) }}</span>
-          <span v-else class="proj-count">{{ entry.project.sessionCount }}</span>
+          <span v-if="modHintDown && shortcutForIndex(entryIndex(item.entry))" class="proj-shortcut">{{ shortcutForIndex(entryIndex(item.entry)) }}</span>
+          <span v-else class="proj-count">{{ item.entry.project.sessionCount }}</span>
         </div>
+        </template>
       </template>
       <div v-if="!projects.length" class="sidebar-sub" style="padding: 12px">
         {{ t('sidebar.noSessions', { agent: agentName }) }}

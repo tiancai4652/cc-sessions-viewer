@@ -36,6 +36,8 @@ export interface ProjectInfo {
   bookmarked?: boolean
   parentDirName?: string
   worktreeName?: string
+  /** 项目所属主机，null=本机。侧边栏按 hostId 分组渲染。 */
+  hostId?: string | null
 }
 
 export interface SessionMeta {

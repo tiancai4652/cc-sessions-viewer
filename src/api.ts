@@ -52,12 +52,13 @@ export interface CodexVisibilityOptions {
 export const listProjects = (
   agent: Agent,
   options: CodexVisibilityOptions = {},
+  host?: string | null,
 ) =>
   invoke<ProjectInfo[]>('list_projects', {
     agent,
     includeCodexInternal: options.includeCodexInternal ?? false,
     includeCodexArchived: options.includeCodexArchived ?? false,
-    host: activeHostId.value,
+    host: host === undefined ? activeHostId.value : host,
   })
 
 /** 把原生窗口外观（标题栏 / 失焦红绿灯灰圈）钉到 App 主题。null = 跟随系统。 */
