@@ -237,12 +237,15 @@ fn probe_agents_and_bins(
     let win = is_win(client);
     let script = if win {
         let mut parts = vec!["$defs = @(".to_string()];
-        for (a, kind) in [
+        let defs = [
             ("claude", 1u8), ("codex", 1u8), ("grok", 1u8), ("kimicode", 1u8),
             ("pi", 1u8), ("agy", 1u8), ("opencode", 0u8),
-        ] {
-            let root = if a == "opencode" { opencode_db_expr(true) } else { agent_root(a, true) };
-            parts.push(format!("  @('{a}', \"{root}\", {kind}),"));
+        ];
+        for (i, (a, kind)) in defs.iter().enumerate() {
+            let root = if *a == "opencode" { opencode_db_expr(true) } else { agent_root(a, true) };
+            // PS 5.1 不允许数组内尾随逗号 → 最后一项不加逗号。
+            let comma = if i + 1 == defs.len() { "" } else { "," };
+            parts.push(format!("  @('{a}', \"{root}\", {kind}){comma}"));
         }
         parts.push(")".to_string());
         parts.push("foreach ($d in $defs) {".to_string());
