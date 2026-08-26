@@ -605,6 +605,7 @@ export default {
   'toast.settingsReset': 'Default settings restored',
   'toast.copied': 'Copied',
   'toast.copyFail': 'Copy failed: {e}',
+    'toast.copy': 'Copy',
   'toast.loadProjectsFail': 'Failed to load projects: {e}',
   'toast.bookmarkAdded': 'Folder added',
   'toast.bookmarkExists': 'Folder already exists',

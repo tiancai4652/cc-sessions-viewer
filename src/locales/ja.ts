@@ -605,6 +605,7 @@ export default {
   'toast.settingsReset': 'デフォルト設定に戻しました',
   'toast.copied': 'コピーしました',
   'toast.copyFail': 'コピーに失敗: {e}',
+    'toast.copy': 'コピー',
   'toast.loadProjectsFail': 'プロジェクトの読み込みに失敗: {e}',
   'toast.bookmarkAdded': 'フォルダーを追加しました',
   'toast.bookmarkExists': 'フォルダーは既に存在します',

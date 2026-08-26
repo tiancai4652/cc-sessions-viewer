@@ -1319,7 +1319,17 @@ let toastTimer: number | undefined
 function notify(msg: string, error = false) {
   toast.value = { show: true, msg, error }
   clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => (toast.value.show = false), 2600)
+  // 错误 toast 不自动消失（可复制/手动关闭），便于排查；普通提示 2.6s 后消失。
+  if (!error) {
+    toastTimer = window.setTimeout(() => (toast.value.show = false), 2600)
+  }
+}
+function dismissToast() {
+  clearTimeout(toastTimer)
+  toast.value.show = false
+}
+function copyToast() {
+  navigator.clipboard?.writeText(toast.value.msg).catch(() => {})
 }
 
 function loadWindowCloseAction(): WindowCloseAction | null {
@@ -4799,8 +4809,21 @@ provide<PaneActions>(PaneActionsKey, {
 
     <!-- toast -->
     <Transition name="fade">
-      <div v-if="toast.show" class="toast" :class="{ error: toast.error }">
-        {{ toast.msg }}
+      <div
+        v-if="toast.show"
+        class="toast"
+        :class="{ error: toast.error }"
+        @click="toast.error && dismissToast()"
+      >
+        <span class="toast-msg" @click.stop>{{ toast.msg }}</span>
+        <template v-if="toast.error">
+          <button class="toast-btn" @click.stop="copyToast()">{{ t('toast.copy') }}</button>
+          <button class="toast-btn toast-close" @click.stop="dismissToast()" aria-label="close">
+            <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
+              <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </template>
       </div>
     </Transition>
   </div>

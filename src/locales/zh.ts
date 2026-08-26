@@ -601,6 +601,7 @@ export default {
   'toast.settingsReset': '已恢复默认设置',
   'toast.copied': '已复制',
   'toast.copyFail': '复制失败：{e}',
+    'toast.copy': '复制',
   'toast.loadProjectsFail': '加载项目失败：{e}',
   'toast.bookmarkAdded': '已添加文件夹',
   'toast.bookmarkExists': '该文件夹已存在',

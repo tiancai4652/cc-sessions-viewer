@@ -602,6 +602,7 @@ export default {
   'toast.settingsReset': '已恢復預設設定',
   'toast.copied': '已複製',
   'toast.copyFail': '複製失敗：{e}',
+    'toast.copy': '複製',
   'toast.loadProjectsFail': '載入專案失敗：{e}',
   'toast.bookmarkAdded': '已新增資料夾',
   'toast.bookmarkExists': '該資料夾已存在',

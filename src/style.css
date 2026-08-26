@@ -7367,6 +7367,10 @@ body.is-tab-reordering * {
   top: 52px;
   left: 50%;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(640px, calc(100vw - 32px));
   background: var(--text);
   color: var(--bg);
   padding: 8px 16px;
@@ -7376,6 +7380,35 @@ body.is-tab-reordering * {
   z-index: 60;
   box-shadow: var(--shadow-md);
   letter-spacing: -0.005em;
+  user-select: none;
+}
+.toast.error {
+  background: var(--danger);
+  color: #fff;
+  border-radius: 12px;
+  user-select: text;
+  cursor: pointer;
+}
+.toast-msg {
+  overflow-wrap: anywhere;
+}
+.toast-btn {
+  flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, #fff 40%, transparent);
+  background: color-mix(in srgb, #fff 14%, transparent);
+  color: inherit;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.toast-btn:hover {
+  background: color-mix(in srgb, #fff 26%, transparent);
+}
+.toast-close {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 5px;
 }
 .toast.error {
   background: var(--danger);
