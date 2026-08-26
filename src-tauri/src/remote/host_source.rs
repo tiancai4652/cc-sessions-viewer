@@ -63,6 +63,7 @@ fn opencode_db_expr(win: bool) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 impl HostSource {
     pub fn new(client: Arc<SshClient>, agent: String) -> Self {
         Self { client, agent }
@@ -288,21 +289,41 @@ impl HostSource {
     }
 
     fn codex_list_sessions(&self, cwd: &str, offset: usize, limit: usize, _include_internal: bool, _include_archived: bool) -> Result<SessionPage, String> {
-        let root = self.resolve_root(agent_root("codex", self.is_win()))?;
-        let files = self.list_files(&root, "rollout-*.jsonl")?;
+        let root = agent_root("codex", self.is_win());
+        // 单条脚本：读所有 rollout 首行 JSON 提取 cwd/id + stat，一次往返。
+        // 输出 `cwd\t id\t mtime_s\t size`，仅含首行能解析出 id 的文件。
+        let out = if self.is_win() {
+            self.ssh(&format!(
+                "Get-ChildItem -Path \"{root}\" -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue | % {{ \
+                 $first=Get-Content -LiteralPath $_.FullName -TotalCount 1 -ErrorAction SilentlyContinue; \
+                 if (-not $first) {{ return }}; \
+                 try {{ $j=$first | ConvertFrom-Json }} catch {{ return }}; \
+                 $cw=$j.payload.cwd; $id=$j.payload.id; \
+                 if (-not $id) {{ return }}; \
+                 $t=[int64]($_.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds; \
+                 \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $cw, $id, $t, $_.Length }}"
+            ))?
+        } else {
+            self.ssh(&format!(
+                "find {root} -name 'rollout-*.jsonl' 2>/dev/null | while read -r f; do \
+                 h=$(head -1 \"$f\" 2>/dev/null); \
+                 id=$(echo \"$h\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); \
+                 [ -n \"$id\" ] || continue; \
+                 cw=$(echo \"$h\" | sed -n 's/.*\"cwd\":\"\\([^\"]*\\)\".*/\\1/p'); \
+                 m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\"); \
+                 s=$(stat -c '%s' \"$f\" 2>/dev/null || stat -f '%z' \"$f\"); \
+                 printf '%s\\t%s\\t%s\\t%s\\n' \"$cw\" \"$id\" \"$m\" \"$s\"; done"
+            ))?
+        };
         let mut matched: Vec<(String, u64, u64, String)> = Vec::new();
-        for f in files.lines() {
-            let f = f.trim().replace('\\', "/");
-            if f.is_empty() { continue; }
-            let head = self.read_first_line(&f).unwrap_or_default();
-            let Ok(v) = serde_json::from_str::<Value>(&head) else { continue; };
-            let payload = v.get("payload").unwrap_or(&Value::Null);
-            let file_cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-            if file_cwd != cwd { continue; }
-            let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            if id.is_empty() { continue; }
-            let (mt, size) = self.stat_file(&f).unwrap_or((0, 0));
-            matched.push((id, mt * 1000, size, f));
+        for line in out.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 4 { continue; }
+            if parts[0] != cwd { continue; }
+            let id = parts[1].to_string();
+            let mtime = parts[2].parse::<u64>().unwrap_or(0) * 1000;
+            let size = parts[3].parse::<u64>().unwrap_or(0);
+            matched.push((id.clone(), mtime, size, format!("{root}/{id}.jsonl")));
         }
         matched.sort_by_key(|m| std::cmp::Reverse(m.1));
         let total = matched.len();
@@ -320,19 +341,37 @@ impl HostSource {
     }
 
     fn codex_list_projects(&self, _include_internal: bool, _include_archived: bool) -> Result<Vec<ProjectInfo>, String> {
-        let root = self.resolve_root(agent_root("codex", self.is_win()))?;
-        let files = self.list_files(&root, "rollout-*.jsonl")?;
+        let root = agent_root("codex", self.is_win());
+        // 单条脚本：遍历 rollout，按首行 cwd 聚合 count/last_mtime，一次往返。
+        // 输出 `cwd\t count\t last_mtime_s`（cwd 可能为 "(未知目录)"）。
+        let out = if self.is_win() {
+            self.ssh(&format!(
+                "Get-ChildItem -Path \"{root}\" -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue | % {{ \
+                 $first=Get-Content -LiteralPath $_.FullName -TotalCount 1 -ErrorAction SilentlyContinue; \
+                 if (-not $first) {{ return }}; \
+                 try {{ $j=$first | ConvertFrom-Json }} catch {{ return }}; \
+                 $cw=$j.payload.cwd; if (-not $cw) {{ $cw='(未知目录)' }}; \
+                 \"{{0}}`t{{1}}\" -f $cw, [int64]($_.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds }}"
+            ))?
+        } else {
+            self.ssh(&format!(
+                "find {root} -name 'rollout-*.jsonl' 2>/dev/null | while read -r f; do \
+                 h=$(head -1 \"$f\" 2>/dev/null); \
+                 cw=$(echo \"$h\" | sed -n 's/.*\"cwd\":\"\\([^\"]*\\)\".*/\\1/p'); \
+                 [ -n \"$cw\" ] || cw='(未知目录)'; \
+                 m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\"); \
+                 printf '%s\\t%s\\n' \"$cw\" \"$m\"; done"
+            ))?
+        };
         let mut map: std::collections::HashMap<String, (usize, u64)> = Default::default();
-        for f in files.lines() {
-            let f = f.trim().replace('\\', "/");
-            if f.is_empty() { continue; }
-            let head = self.read_first_line(&f).unwrap_or_default();
-            let Ok(v) = serde_json::from_str::<Value>(&head) else { continue; };
-            let cwd = v.pointer("/payload/cwd").and_then(Value::as_str).unwrap_or("(未知目录)").to_string();
-            let (mt, _) = self.stat_file(&f).unwrap_or((0, 0));
+        for line in out.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 2 { continue; }
+            let cwd = parts[0].to_string();
+            let mtime = parts[1].parse::<u64>().unwrap_or(0);
             let entry = map.entry(cwd).or_insert((0, 0));
             entry.0 += 1;
-            if mt > entry.1 { entry.1 = mt; }
+            if mtime > entry.1 { entry.1 = mtime; }
         }
         let mut out: Vec<ProjectInfo> = map.into_iter().map(|(cwd, (count, last))| ProjectInfo {
             dir_name: cwd.clone(), display_path: cwd, session_count: count,
@@ -464,26 +503,48 @@ impl SessionSource for HostSource {
         if self.agent == "codex" { return self.codex_list_projects(include_codex_internal, include_codex_archived); }
         let root = agent_root(&self.agent, self.is_win());
         if root.is_empty() { return Err("此 agent 暂不支持远程浏览".into()); }
-        let root_abs = self.resolve_root(root)?;
-        let out = self.list_dirs(&root_abs)?;
+        // 单条脚本：遍历所有项目目录，每个项目 count + last_mtime，一次往返。
+        let out = if self.is_win() {
+            self.ssh(&format!(
+                "Get-ChildItem -Path \"{root}\" -Directory -ErrorAction SilentlyContinue | % {{ \
+                 $p = $_.FullName; \
+                 $fs = Get-ChildItem -LiteralPath $p -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue; \
+                 $c = @($fs).Count; \
+                 if ($c -gt 0) {{ \
+                   $last = 0; \
+                   foreach ($f in $fs) {{ \
+                     $t = [int64]($f.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds; \
+                     if ($t -gt $last) {{ $last = $t }} \
+                   }}; \
+                   \"{{0}}`t{{1}}`t{{2}}\" -f $_.Name, $c, $last \
+                 }} \
+               }}"
+            ))?
+        } else {
+            self.ssh(&format!(
+                "for d in {root}/*/; do \
+                 [ -d \"$d\" ] || continue; \
+                 n=0; last=0; \
+                 while IFS= read -r f; do \
+                   n=$((n+1)); \
+                   m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\" 2>/dev/null); \
+                   [ \"$m\" -gt \"$last\" ] && last=$m; \
+                 done < <(find \"$d\" -name '*.jsonl' 2>/dev/null); \
+                 [ \"$n\" -gt 0 ] || continue; \
+                 printf '%s\\t%s\\t%s\\n' \"$(basename \"$d\")\" \"$n\" \"$last\"; \
+                 done"
+            ))?
+        };
         let mut projects = Vec::new();
         for line in out.lines() {
-            let dir = line.trim().replace('\\', "/").trim_end_matches('/').to_string();
-            let dir_name = match dir.rsplit('/').next() { Some(n) => n.to_string(), None => continue };
-            if dir_name.is_empty() { continue; }
-            let files = self.list_files(&dir, "*.jsonl")?;
-            let mut count = 0usize;
-            let mut last_ms = 0u64;
-            for f in files.lines() {
-                let f = f.trim().replace('\\', "/");
-                if f.is_empty() { continue; }
-                count += 1;
-                let (mt, _) = self.stat_file(&f).unwrap_or((0, 0));
-                if mt * 1000 > last_ms { last_ms = mt * 1000; }
-            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 { continue; }
+            let dir_name = parts[0].to_string();
+            let count: usize = parts[1].parse().unwrap_or(0);
+            let last: u64 = parts[2].parse().unwrap_or(0);
             if count == 0 { continue; }
             let display_path = if self.agent == "claude" { dir_name.replace('-', "/") } else { dir_name.clone() };
-            projects.push(ProjectInfo { dir_name, display_path, session_count: count, last_modified: last_ms, exists: true, bookmarked: false, parent_dir_name: None, worktree_name: None });
+            projects.push(ProjectInfo { dir_name, display_path, session_count: count, last_modified: last * 1000, exists: true, bookmarked: false, parent_dir_name: None, worktree_name: None });
         }
         projects.sort_by_key(|p| std::cmp::Reverse(p.last_modified));
         let _ = (include_codex_internal, include_codex_archived);
@@ -494,15 +555,26 @@ impl SessionSource for HostSource {
         if self.is_opencode() { return self.opencode_list_sessions(project_key, offset, limit, include_codex_archived); }
         if self.agent == "codex" { return self.codex_list_sessions(project_key, offset, limit, include_codex_internal, include_codex_archived); }
         let root = agent_root(&self.agent, self.is_win());
-        let root_abs = self.resolve_root(root)?;
-        let dir = format!("{root_abs}/{project_key}");
-        // 统一的输出格式：每行 `mtime_s\t size\t id`
+        let dir = format!("{root}/{project_key}");
+        // 单条脚本：列出所有 jsonl + mtime + size + id + 标题，一次往返。
+        // 输出 `mtime_s\t size\t id\t title_raw`（title_raw 可能为空）。
         let out = if self.is_win() {
             self.ssh(&format!(
-                "Get-ChildItem -Path {} -Recurse -File -Filter '*.jsonl' | % {{ \
-                 $i=Get-Item -LiteralPath $_.FullName; \
+                "Get-ChildItem -Path {} -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue | % {{ \
                  $id=[IO.Path]::GetFileNameWithoutExtension($_.FullName); \
-                 \"{{0}}`t{{1}}`t{{2}}\" -f [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds, $i.Length, $id }}",
+                 $t=[int64]($_.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds; \
+                 $v=''; \
+                 try {{ \
+                   $sr=New-Object System.IO.StreamReader($_.FullName,[System.Text.Encoding]::UTF8); \
+                   $buf=New-Object char[] 8192; $n=$sr.Read($buf,0,8192); $sr.Dispose(); \
+                   if ($n -gt 0) {{ \
+                     $c = -join $buf[0..($n-1)]; \
+                     $ms=[regex]::Matches($c, '\"custom-title\":\"[^\"]*\"'); \
+                     if ($ms.Count) {{ $v=$ms[$ms.Count-1].Value }} \
+                     elseif ($c -match '\"text\":\"[^\"]*\"') {{ $v=$matches[0] }} \
+                   }} \
+                 }} catch {{}}; \
+                 \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $t, $_.Length, $id, $v }}",
                 powershell_quote(&dir)
             ))?
         } else {
@@ -510,20 +582,33 @@ impl SessionSource for HostSource {
                 "find {dir} -name '*.jsonl' 2>/dev/null | while read -r f; do \
                  m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\"); \
                  s=$(stat -c '%s' \"$f\" 2>/dev/null || stat -f '%z' \"$f\"); \
-                 echo \"$m\\t$s\\t$(basename \"$f\" .jsonl)\"; done"
+                 id=$(basename \"$f\" .jsonl); \
+                 t=$(head -c 8192 \"$f\" 2>/dev/null | grep -o '\"custom-title\":\"[^\"]*\"' | tail -1); \
+                 if [ -z \"$t\" ]; then t=$(head -c 4096 \"$f\" 2>/dev/null | grep -o '\"text\":\"[^\"]*\"' | head -1); fi; \
+                 printf '%s\\t%s\\t%s\\t%s\\n' \"$m\" \"$s\" \"$id\" \"$t\"; done"
             ))?
         };
         let mut sessions = Vec::new();
         for line in out.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 { continue; }
-            let mtime_s = parts[0].parse::<u64>().unwrap_or(0);
-            let size = parts[1].parse::<u64>().unwrap_or(0);
-            let id = parts[2].to_string();
+            let mut parts = line.splitn(4, '\t');
+            let mtime_s = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let id = parts.next().unwrap_or("").to_string();
+            let title_raw = parts.next().unwrap_or("");
             let file_name = format!("{id}.jsonl");
             let path = format!("{dir}/{file_name}");
+            let title = if !title_raw.is_empty() {
+                let raw = title_raw.trim();
+                if raw.starts_with("\"custom-title\":\"") {
+                    raw.trim_start_matches("\"custom-title\":\"").trim_end_matches('"').to_string()
+                } else if raw.starts_with("\"text\":\"") {
+                    crate::util::clean_title(raw.trim_start_matches("\"text\":\"").trim_end_matches('"'))
+                } else {
+                    String::new()
+                }
+            } else { String::new() };
             sessions.push(SessionMeta {
-                id, file_name, path, title: String::new(), cwd: None, created: None,
+                id, file_name, path, title, cwd: None, created: None,
                 modified: mtime_s * 1000, size, message_count: 0, pi_branch_count: None,
                 pi_entry_count: None, codex_app_list_rank: None, codex_app_list_scanned: 0,
                 codex_app_first_page_size: 0, codex_app_first_page_position: 0,
@@ -533,21 +618,7 @@ impl SessionSource for HostSource {
         sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
         let total = sessions.len();
         let page: Vec<SessionMeta> = sessions.into_iter().skip(offset).take(limit).collect();
-        let page = page.into_iter().map(|mut s| {
-            if let Ok(title) = self.extract_title(&s.path) {
-                if !title.trim().is_empty() {
-                    let t = title.trim().trim_start_matches("\"custom-title\":\"").trim_end_matches('"');
-                    s.title = t.to_string();
-                }
-            }
-            if s.title.is_empty() {
-                if let Ok(first) = self.extract_text(&s.path) {
-                    let t = first.trim().trim_start_matches("\"text\":\"").trim_end_matches('"').to_string();
-                    s.title = crate::util::clean_title(&t);
-                }
-            }
-            s
-        }).collect();
+        let _ = (include_codex_internal, include_codex_archived);
         Ok(SessionPage { total, sessions: page })
     }
 
