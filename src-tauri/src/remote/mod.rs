@@ -43,41 +43,6 @@ fn bin_paths() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
     BIN_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 连接时解析所有探测到的 agent 的 CLI 二进制绝对路径并缓存。
-/// 只需跑一次，后续 spawn 新终端/PTY 不再需要 rc_bootstrap。
-/// 优先默认 PATH + 常见自定义安装目录（快，~100ms）；找不到才回退 rc_bootstrap
-/// （conda init + activate 约 2s，只在少见布局下触发）。
-pub fn resolve_agent_bins(host_id: &str, client: &ssh::SshClient, agents: &[String]) {
-    let win = is_win(client);
-    let mut map = HashMap::new();
-    for a in agents {
-        // Windows：Get-Command 走 PATHEXT 自动补 .cmd/.exe 后缀。
-        let fast = if win {
-            format!("(Get-Command {a} -ErrorAction SilentlyContinue).Source")
-        } else {
-            format!(
-                "command -v {a} 2>/dev/null || \
-                 for d in \"$HOME/.local/bin\" \"$HOME/.opencode/bin\" \"$HOME/.grok/bin\" \
-                            \"$HOME/.codex/bin\" \"$HOME/.claude/local\" \"/usr/local/bin\" \"/usr/bin\"; do \
-                   [ -x \"$d/{a}\" ] && echo \"$d/{a}\" && break; \
-                 done"
-            )
-        };
-        let mut path = client.run(&fast).ok().map(|o| o.trim().to_string()).filter(|p| !p.is_empty());
-        if path.is_none() && !win {
-            // 兜底：完整用户 shell 环境里找（慢）。Windows 无 rc 文件，跳过。
-            let slow = format!(". ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null; command -v {a}");
-            path = client.run(&slow).ok().map(|o| o.trim().to_string()).filter(|p| !p.is_empty());
-        }
-        if let Some(p) = path {
-            map.insert(a.clone(), p);
-        }
-    }
-    if let Ok(mut m) = bin_paths().lock() {
-        m.insert(host_id.to_string(), map);
-    }
-}
-
 /// 返回已解析的远程 agent CLI 二进制路径（如 `/root/.opencode/bin/opencode`）。
 /// 未缓存时返回 None，调用方回退到 rc_bootstrap + 裸命令名。
 pub fn agent_bin(host_id: &str, agent: &str) -> Option<String> {
@@ -235,38 +200,9 @@ fn host_connect_sync(app: tauri::AppHandle, host_id: String) -> Result<HostConne
     let client = ssh::SshClient::connect(&host.ssh_target, host.port)?;
     let client = Arc::new(client);
 
-    // 探测远程可用 agent：文件型尝试列目录；opencode 尝试查库
-    let win = is_win(&client);
-    let mut agents = Vec::new();
-    for name in &["claude", "codex", "grok", "kimicode", "pi", "agy", "opencode"] {
-        if *name == "opencode" {
-            let db = opencode_db_expr(win);
-            let probe = if win {
-                format!("if (Test-Path -LiteralPath \"{db}\") {{ 'ok' }}")
-            } else {
-                format!("test -f {db} && echo ok")
-            };
-            if let Ok(out) = client.run(&probe) {
-                if out.trim() == "ok" {
-                    agents.push(name.to_string());
-                }
-            }
-            continue;
-        }
-        let root = agent_root(name, win);
-        if !root.is_empty() {
-            let probe = if win {
-                format!("if (Test-Path -LiteralPath \"{root}\") {{ (Get-ChildItem -LiteralPath \"{root}\" -Directory | Select-Object -First 1).FullName }}")
-            } else {
-                format!("ls -d \"{root}\"/*/ 2>/dev/null | head -1")
-            };
-            if let Ok(out) = client.run(&probe) {
-                if !out.trim().is_empty() {
-                    agents.push(name.to_string());
-                }
-            }
-        }
-    }
+    // 一次往返探测全部 agent（目录/db 存在性）+ 各自 CLI 二进制路径。
+    let (agents, bins) = probe_agents_and_bins(&client)?;
+
     // 更新主机记录的 agent 列表 + last_seen
     {
         let mut hosts = load_hosts(&app)?;
@@ -277,17 +213,72 @@ fn host_connect_sync(app: tauri::AppHandle, host_id: String) -> Result<HostConne
         }
     }
 
-    // 解析所有已探测 agent 的 CLI 绝对路径并缓存 —— spawn 新终端时直接复用，
-    // 不再每次跑昂贵的 rc_bootstrap（conda init + activate 约 1.9s）。
-    resolve_agent_bins(&host.id, client.as_ref(), &agents);
-    // 捕获用户 rc 环境的差异化变量（PATH / 代理 / API key 等），spawn 新终端时注入。
-    resolve_rc_env(&host.id, client.as_ref());
+    // 缓存已解析的 agent CLI 绝对路径 —— spawn 新终端时直接复用。
+    if let Ok(mut m) = bin_paths().lock() {
+        m.insert(host.id.clone(), bins);
+    }
+    // Windows 上环境是系统级，无需 rc 注入；POSIX 才需要捕获差异化变量。
+    if !is_win(&client) {
+        resolve_rc_env(&host.id, client.as_ref());
+    }
 
     connections()
         .lock()
         .map_err(|e| e.to_string())?
         .insert(host.id, client);
     Ok(HostConnectResult { version: "shell".to_string(), agents })
+}
+
+/// 一次 ssh 往返探测所有 agent：目录/db 存在性 + 各自 CLI 二进制路径。
+/// 返回 `(agents, bins)`，每行输出 `agent|bin`，bin 可能为空。
+fn probe_agents_and_bins(
+    client: &ssh::SshClient,
+) -> Result<(Vec<String>, HashMap<String, String>), String> {
+    let win = is_win(client);
+    let script = if win {
+        let mut parts = vec!["$defs = @(".to_string()];
+        for (a, kind) in [
+            ("claude", 1u8), ("codex", 1u8), ("grok", 1u8), ("kimicode", 1u8),
+            ("pi", 1u8), ("agy", 1u8), ("opencode", 0u8),
+        ] {
+            let root = if a == "opencode" { opencode_db_expr(true) } else { agent_root(a, true) };
+            parts.push(format!("  @('{a}', \"{root}\", {kind}),"));
+        }
+        parts.push(")".to_string());
+        parts.push("foreach ($d in $defs) {".to_string());
+        parts.push("  $a = $d[0]; $p = $d[1]".to_string());
+        parts.push("  $exists = if ($d[2] -eq 1) { Test-Path -LiteralPath $p -PathType Container } else { Test-Path -LiteralPath $p -PathType Leaf }".to_string());
+        parts.push("  if ($exists) { $bin = (Get-Command $a -ErrorAction SilentlyContinue).Source; \"$a|$bin\" }".to_string());
+        parts.push("}".to_string());
+        parts.join("\n")
+    } else {
+        "for a in claude codex grok kimicode pi agy; do\n\
+           case \"$a\" in\n\
+             claude) p=\"$HOME/.claude/projects\";; codex) p=\"$HOME/.codex/sessions\";;\n\
+             grok) p=\"${GROK_HOME:-$HOME/.grok}/sessions\";; kimicode) p=\"$HOME/.kimicode/projects\";;\n\
+             pi) p=\"$HOME/.pi/sessions\";; agy) p=\"$HOME/.gemini/antigravity-cli/brain\";;\n\
+           esac\n\
+           if [ -d \"$p\" ]; then b=$(command -v \"$a\" 2>/dev/null); printf '%s|%s\\n' \"$a\" \"$b\"; fi\n\
+         done\n\
+         p=\"${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db\"\n\
+         if [ -f \"$p\" ]; then b=$(command -v opencode 2>/dev/null); printf 'opencode|%s\\n' \"$b\"; fi"
+            .to_string()
+    };
+    let out = client.run(&script)?;
+    let mut agents = Vec::new();
+    let mut bins = HashMap::new();
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((a, b)) = line.split_once('|') else { continue; };
+        agents.push(a.to_string());
+        if !b.is_empty() {
+            bins.insert(a.to_string(), b.to_string());
+        }
+    }
+    Ok((agents, bins))
 }
 
 /// 断开远程主机。

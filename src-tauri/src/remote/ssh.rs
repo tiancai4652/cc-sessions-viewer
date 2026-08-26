@@ -33,8 +33,7 @@ impl SshClient {
     /// `ssh_target` 可以是 `user@host` 或别名。
     pub fn connect(target: &str, port: Option<u16>) -> Result<Self, String> {
         let control_path = format!("/tmp/cc-sv-ssh-{}-{}", target.replace(['@', ':', '.'], "_"), std::process::id());
-        // 预热：建立 ControlMaster 持久连接
-        Self::run_cmd(target, port, &control_path, "echo ready")?;
+        // 方言探测的第一条命令同时承担预热（建立 ControlMaster），省掉一次往返。
         let dialect = Self::detect_dialect(target, port, &control_path)?;
         Ok(Self {
             target: target.to_string(),
@@ -47,7 +46,7 @@ impl SshClient {
         self.dialect
     }
 
-    /// 探测远端 shell 方言：先试 POSIX `sh -lc`，再试 Windows PowerShell。
+    /// 探测远端 shell 方言：先试 POSIX `sh -lc`（兼作预热），再试 Windows PowerShell。
     fn detect_dialect(target: &str, port: Option<u16>, control_path: &str) -> Result<Dialect, String> {
         // cmd.exe 也有 `echo`，所以用 `sh -lc` 区分：POSIX 有 sh，cmd 没有。
         if let Ok(out) = Self::run_cmd(target, port, control_path, "sh -lc 'echo CC_REMOTE_OK'") {
