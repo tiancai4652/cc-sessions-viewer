@@ -141,6 +141,9 @@ test -f ~/.local/share/opencode/opencode.db && echo "opencode db OK"
 
 ## Windows 分支（任务 W1 ~ W5）
 
+> **只给 Windows 设备用**：直接复制 `windows-device-ai-setup.md` 给 Windows 上的
+> AI 执行即可（自包含，无需读本文件）。下面内容与之一致，保留在此便于统一维护。
+
 > 适用：目标设备是 Windows（原生，无需 WSL）。
 > App 已原生支持 Windows 目标：ssh 进去后自动识别为 PowerShell，用
 > `Get-ChildItem` / `Get-Content` 等原生命令读取 **Windows 本地的 agent 会话**
