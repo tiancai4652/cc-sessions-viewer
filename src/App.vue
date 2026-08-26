@@ -1890,7 +1890,8 @@ async function refreshSessions() {
   }
 }
 
-// 打开文件浏览器 tab（项目 cwd → view tab，与会话/git tab 同级）。同项目已有文件 tab 则复用。
+// 打开文件浏览器 tab。若当前 pane 正跑 AI CLI（TUI），自动分屏出新 pane 放文件浏览，
+// 使文件列表与 CLI 窗口同屏可见；否则在当前 pane 打开。同项目已有文件 tab 则复用。
 function openFileTab(root?: string) {
   const fileRoot = root || activeProject.value?.displayPath
   if (!fileRoot) return
@@ -1902,12 +1903,19 @@ function openFileTab(root?: string) {
     setActiveViewTab(existing.uiId)
     return
   }
+  const fp = focusedPane.value
+  let paneId: number | undefined
+  if (fp && fp.activeUiId !== null) {
+    const created = splitPane(fp.id, 'col')
+    if (created) paneId = created.id
+  }
   createViewTab({
     type: 'file',
     agent: agent.value,
     projectKey: key,
     title: t('fileExplorer.open'),
     fileRoot,
+    paneId,
   })
 }
 

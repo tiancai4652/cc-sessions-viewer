@@ -80,6 +80,8 @@ const emit = defineEmits<{
   newShell: []
   /** 入口 2 - 打开当前项目的 Git Changes tab */
   gitChanges: []
+  /** 入口 3 - 打开文件浏览器 tab（与会话 tab 同级，聚焦 pane 有 TUI 时自动分屏） */
+  fileBrowse: []
   refresh: []
   hydrateSaved: [saved: SavedTab]
   /** saved tab 右键「重命名」—— 复用会话重命名弹窗（saved 分支只改内存标题） */
@@ -1246,6 +1248,17 @@ onUnmounted(() => {
         class="term-tab-sep"
         aria-hidden="true"
       />
+      <div
+        v-if="inProjectBrowse"
+        class="term-tab view-tab"
+        v-tooltip:bottom="t('fileExplorer.open')"
+        role="button"
+        tabindex="0"
+        @click="emit('fileBrowse')"
+      >
+        <IconFolder class="term-tab-agent" />
+        <span class="term-tab-title">{{ t('fileExplorer.open') }}</span>
+      </div>
     </div>
 
     <!-- 滑动区（红框动效区域）：只放终端 / saved tab -->

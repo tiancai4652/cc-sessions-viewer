@@ -170,6 +170,7 @@ const liveChatMeta = computed<SessionMeta>(() => {
       @new-gui-session="actions.newGuiSession"
       @new-shell="actions.newShellSession"
       @git-changes="actions.openGitChanges"
+      @file-browse="actions.openFileTab"
       @refresh="actions.refreshSessions"
       @hydrate-saved="actions.hydrateSavedTab"
     />
