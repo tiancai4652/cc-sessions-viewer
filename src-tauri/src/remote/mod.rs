@@ -332,7 +332,7 @@ fn tailscale_scan_sync() -> Result<crate::types::TailscaleScanResult, String> {
         .and_then(|s| s.get("ID"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut devices = Vec::new();
+    let mut raw_peers: Vec<(String, String, String, String, bool)> = Vec::new();
     if let Some(peers) = v.get("Peer").and_then(Value::as_object) {
         for p in peers.values() {
             if p.get("ID").and_then(Value::as_str) == Some(self_id) {
@@ -358,34 +358,58 @@ fn tailscale_scan_sync() -> Result<crate::types::TailscaleScanResult, String> {
                 .unwrap_or("")
                 .to_string();
             let online = p.get("Online").and_then(Value::as_bool).unwrap_or(false);
-            // 自动验证：在线设备依次试「本机用户名」→（Windows 再试常见管理员名），
-            // 通了说明「用户名+密钥」已就绪，可一键添加连接；记下实际成功的用户名用于预填。
-            let mut probed_username = String::new();
-            if online {
-                if !local_username.is_empty() && probe_ssh(&local_username, &ip) {
-                    probed_username = local_username.clone();
+            // 先把 peer 元数据收集，探测后面并行做（避免在多线程里持有 json 引用）。
+            raw_peers.push((host_name, dns_name, os, ip, online));
+        }
+    }
+    // 并行探测：每台在线设备各自 ssh 探测（线程池，互不阻塞）。
+    let local_username = local_username; // move into scope
+    let n = raw_peers.len();
+    let results: std::sync::Mutex<Vec<Option<(bool, String)>>> = std::sync::Mutex::new(vec![None; n]);
+    std::thread::scope(|s| {
+        for (i, (_, _dns_name, os, ip, online)) in raw_peers.iter().enumerate() {
+            if !*online {
+                continue;
+            }
+            let ip = ip.clone();
+            let os = os.clone();
+            let lu = local_username.clone();
+            let results = &results;
+            s.spawn(move || {
+                let mut probed = String::new();
+                if !lu.is_empty() && probe_ssh(&lu, &ip) {
+                    probed = lu;
                 } else if os.eq_ignore_ascii_case("windows") {
                     for alt in ["administrator", "Administrator", "admin"] {
                         if probe_ssh(alt, &ip) {
-                            probed_username = alt.to_string();
+                            probed = alt.to_string();
                             break;
                         }
                     }
                 }
-            }
-            let ssh_ready = !probed_username.is_empty();
-            devices.push(crate::types::TailscaleDevice {
-                host_name,
-                dns_name,
-                os,
-                ip,
-                online,
-                ssh_ready,
-                probed_username,
+                if let Ok(mut r) = results.lock() {
+                    r[i] = Some((!probed.is_empty(), probed));
+                }
             });
         }
+    });
+    let results = results.into_inner().unwrap_or_else(|_| vec![None; n]);
+    let mut devices = Vec::with_capacity(n);
+    for (i, (host_name, dns_name, os, ip, online)) in raw_peers.into_iter().enumerate() {
+        let (ssh_ready, probed_username) = match &results[i] {
+            Some((r, u)) => (*r, u.clone()),
+            None => (false, String::new()),
+        };
+        devices.push(crate::types::TailscaleDevice {
+            host_name,
+            dns_name,
+            os,
+            ip,
+            online,
+            ssh_ready,
+            probed_username,
+        });
     }
-    devices.sort_by(|a, b| a.host_name.cmp(&b.host_name));
     Ok(crate::types::TailscaleScanResult {
         local_username,
         devices,
@@ -584,34 +608,35 @@ pub fn remote_search(
     if root.is_empty() {
         return Err("此 agent 暂不支持远程搜索".to_string());
     }
-    // Windows 的 root 含 `$env:` 变量，先展开成绝对路径（单引号里变量不展开）。
-    let root_abs = if win {
-        conn.run(&format!("echo {root}"))
-            .map(|o| o.trim().replace('\\', "/"))
-            .unwrap_or_else(|_| root.to_string())
-    } else {
-        root.to_string()
-    };
+    // dir 直接用含变量的表达式，脚本内让远端 shell 展开（省一次 echo 往返）。
     let dir = match project_key {
-        Some(pk) => format!("{root_abs}/{pk}"),
-        None => root_abs.clone(),
+        Some(pk) => format!("{root}/{pk}"),
+        None => root.to_string(),
     };
-    // 搜索所有 .jsonl（大小写不敏感，只返回文件路径）
+    // 搜索所有 .jsonl（大小写不敏感），一次往返返回 `path\tmtime_s\tsize` 每行。
     let out = if win {
         conn.run(&format!(
-            "Get-ChildItem -Path {} -Recurse -File -Filter '*.jsonl' | \
+            "Get-ChildItem -Path \"{dir}\" -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue | \
              Select-String -Pattern {} -SimpleMatch -List | \
-             Select-Object -First 200 | % {{ $_.Path }}",
-            powershell_quote(&dir),
+             Select-Object -First 200 | % {{ \
+               $i = Get-Item -LiteralPath $_.Path; \
+               \"{{0}}`t{{1}}`t{{2}}\" -f $i.FullName, \
+                 [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds, $i.Length }}",
             powershell_quote(query),
         ))?
     } else {
-        let grep_cmd = format!("grep -ril --include='*.jsonl' {} {dir} 2>/dev/null | head -200", shell_quote(query));
-        conn.run(&grep_cmd)?
+        conn.run(&format!(
+            "grep -ril --include='*.jsonl' {} {dir} 2>/dev/null | head -200 | while read -r f; do \
+             m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\"); \
+             s=$(stat -c '%s' \"$f\" 2>/dev/null || stat -f '%z' \"$f\"); \
+             printf '%s\\t%s\\t%s\\n' \"$f\" \"$m\" \"$s\"; done",
+            shell_quote(query)
+        ))?
     };
     let mut hits = Vec::new();
     for line in out.lines() {
-        let path = line.trim().replace('\\', "/");
+        let mut parts = line.splitn(3, '\t');
+        let path = parts.next().unwrap_or("").trim().replace('\\', "/");
         if path.is_empty() {
             continue;
         }
@@ -620,11 +645,9 @@ pub fn remote_search(
             .unwrap_or("")
             .trim_end_matches(".jsonl")
             .to_string();
-        // 远程 cat 文件到本地临时文件，解析 search hit
-        // 简化：返回基本命中信息，前端打开后精确匹配
         let file_name = format!("{id}.jsonl");
-        // 获取 mtime 和 size
-        let (mt_s, size) = remote_stat(conn, &path);
+        let mt_s = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         hits.push(crate::types::SearchHit {
             project_key: project_key.unwrap_or("").to_string(),
             project_display: project_key.unwrap_or("").to_string(),
@@ -741,32 +764,39 @@ pub fn remote_trash_list(host_id: &str) -> Result<Vec<crate::types::TrashItem>, 
     } else {
         "$HOME/.claude/.session-viewer-trash"
     };
-    // 列出回收站目录中的 .jsonl 文件 + meta 文件
+    // 一次往返列出回收站：.meta 行输出 `M\t<路径>\t<meta内容>`，.jsonl 行输出 `F\t<路径>\t<size>`。
     let out = if win {
-        conn.run(&format!("Get-ChildItem -LiteralPath \"{trash_dir}\" -File | % {{ $_.FullName }}"))?
+        conn.run(&format!(
+            "Get-ChildItem -LiteralPath \"{trash_dir}\" -File -ErrorAction SilentlyContinue | % {{ \
+             if ($_.Name -like '*.meta') {{ \
+               $c = Get-Content -Raw -LiteralPath $_.FullName -ErrorAction SilentlyContinue; \
+               \"M`t{{0}}`t{{1}}\" -f $_.FullName, $c \
+             }} else {{ \"F`t{{0}}`t{{1}}\" -f $_.FullName, $_.Length }} }}"
+        ))?
     } else {
-        conn.run(&format!("ls -1 {trash_dir}/*.jsonl 2>/dev/null; ls -1 {trash_dir}/*.meta 2>/dev/null"))?
+        conn.run(&format!(
+            "for f in {trash_dir}/*.meta; do [ -f \"$f\" ] || continue; \
+             printf 'M\\t%s\\t%s\\n' \"$f\" \"$(cat \"$f\" 2>/dev/null)\"; done; \
+             for f in {trash_dir}/*.jsonl; do [ -f \"$f\" ] || continue; \
+             s=$(stat -c %s \"$f\" 2>/dev/null || stat -f %z \"$f\"); \
+             printf 'F\\t%s\\t%s\\n' \"$f\" \"$s\"; done"
+        ))?
     };
     let mut items = Vec::new();
     for line in out.lines() {
-        let line = line.trim().replace('\\', "/");
-        if line.is_empty() { continue; }
-        if line.ends_with(".meta") {
-            // 读取 meta 获取原始信息
-            let lq = if win { powershell_quote(&line) } else { posix_quote(&line) };
-            let meta = if win {
-                conn.run(&format!("Get-Content -Raw -LiteralPath {lq}")).unwrap_or_default()
-            } else {
-                conn.run(&format!("cat {lq} 2>/dev/null")).unwrap_or_default()
-            };
-            if let Ok(m) = serde_json::from_str::<Value>(&meta) {
+        let mut parts = line.splitn(3, '\t');
+        let kind = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("").trim().replace('\\', "/");
+        let val = parts.next().unwrap_or("");
+        if path.is_empty() { continue; }
+        if kind == "M" && path.ends_with(".meta") {
+            if let Ok(m) = serde_json::from_str::<Value>(val) {
                 let agent = m.get("agent").and_then(Value::as_str).unwrap_or("claude").to_string();
                 let original_path = m.get("originalPath").and_then(Value::as_str).unwrap_or("").to_string();
                 let project_label = m.get("projectLabel").and_then(Value::as_str).unwrap_or("").to_string();
-                // 找对应的 .jsonl 文件
-                let base = line.trim_end_matches(".meta");
+                let base = path.trim_end_matches(".meta");
                 let data_file = format!("{base}.jsonl");
-                let (_mt, size) = remote_stat(&conn, &data_file);
+                let size = val.parse::<u64>().unwrap_or(0);
                 let id = base.rsplit('/').next().unwrap_or("").to_string();
                 items.push(crate::types::TrashItem {
                     trash_file: id,
@@ -774,6 +804,23 @@ pub fn remote_trash_list(host_id: &str) -> Result<Vec<crate::types::TrashItem>, 
                     project_label,
                     original_path,
                     trash_path: data_file,
+                    deleted_at: 0,
+                    title: String::new(),
+                    size,
+                });
+            }
+        } else if kind == "F" && path.ends_with(".jsonl") {
+            // .jsonl 的 size 由对应的 .meta 行带出（上面的 meta 已用 size 字段承接），
+            // 这里记录以便 .meta 缺失时至少能列出项。
+            let id = path.rsplit('/').next().unwrap_or("").trim_end_matches(".jsonl").to_string();
+            if items.iter().all(|i: &crate::types::TrashItem| i.trash_file != id) {
+                let size = val.parse::<u64>().unwrap_or(0);
+                items.push(crate::types::TrashItem {
+                    trash_file: id,
+                    agent: String::new(),
+                    project_label: String::new(),
+                    original_path: String::new(),
+                    trash_path: path,
                     deleted_at: 0,
                     title: String::new(),
                     size,
@@ -937,34 +984,27 @@ pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), Strin
     let conn = connected_client(host_id)?;
     let out = if is_win(&conn) {
         conn.run(&format!(
-            "$f = Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl'; \
+            "$f = Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue; \
              $cnt = @($f).Count; $last = 0; \
              foreach ($i in $f) {{ $t = [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds; if ($t -gt $last) {{ $last = $t }} }}; \
              \"$cnt`t$last\"",
             powershell_quote(path)
         ))?
     } else {
-        conn.run(&format!("find {} -maxdepth 4 -name '*.jsonl' 2>/dev/null", posix_quote(path)))?
+        conn.run(&format!(
+            "n=0; last=0; \
+             while IFS= read -r f; do \
+               n=$((n+1)); \
+               m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\"); \
+               [ \"$m\" -gt \"$last\" ] && last=$m; \
+             done < <(find {} -maxdepth 4 -name '*.jsonl' 2>/dev/null); \
+             printf '%s\\t%s\\n' \"$n\" \"$last\"",
+            posix_quote(path)
+        ))?
     };
-    if is_win(&conn) {
-        let parts: Vec<&str> = out.trim().split('\t').collect();
-        let count = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let last = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        return Ok((count, last * 1000));
-    }
-    let mut count = 0usize;
-    let mut last = 0u64;
-    for f in out.lines() {
-        let f = f.trim();
-        if f.is_empty() {
-            continue;
-        }
-        count += 1;
-        let (mt, _) = remote_stat(&conn, f);
-        if mt > last {
-            last = mt;
-        }
-    }
+    let parts: Vec<&str> = out.trim().split('\t').collect();
+    let count = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let last = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     Ok((count, last * 1000))
 }
 
@@ -976,21 +1016,31 @@ pub fn remote_list_sessions_in_dir(
     limit: usize,
 ) -> Result<crate::types::SessionPage, String> {
     let conn = connected_client(host_id)?;
+    // 单条脚本：列出 jsonl + mtime + size，一次往返。
     let out = if is_win(&conn) {
         conn.run(&format!(
-            "Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl' | % {{ $_.FullName }}",
+            "Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue | % {{ \
+             \"{{0}}`t{{1}}`t{{2}}\" -f $_.FullName, [int64]($_.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds, $_.Length }}",
             powershell_quote(path)
         ))?
     } else {
-        conn.run(&format!("find {} -maxdepth 4 -name '*.jsonl' 2>/dev/null", posix_quote(path)))?
+        conn.run(&format!(
+            "find {} -maxdepth 4 -name '*.jsonl' 2>/dev/null | while read -r f; do \
+             m=$(stat -c '%Y' \"$f\" 2>/dev/null || stat -f '%m' \"$f\"); \
+             s=$(stat -c '%s' \"$f\" 2>/dev/null || stat -f '%z' \"$f\"); \
+             printf '%s\\t%s\\t%s\\n' \"$f\" \"$m\" \"$s\"; done",
+            posix_quote(path)
+        ))?
     };
     let mut files: Vec<(String, u64, u64)> = Vec::new(); // (path, mtime_ms, size)
-    for f in out.lines() {
-        let f = f.trim().replace('\\', "/");
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let f = parts.next().unwrap_or("").trim().replace('\\', "/");
         if f.is_empty() {
             continue;
         }
-        let (mt_s, size) = remote_stat(&conn, &f);
+        let mt_s = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         files.push((f, mt_s * 1000, size));
     }
     files.sort_by_key(|b| std::cmp::Reverse(b.1));
@@ -1071,26 +1121,6 @@ pub fn host_dialect(host_id: &str) -> Result<ssh::Dialect, String> {
         .get(host_id)
         .map(|c| c.dialect())
         .ok_or_else(|| format!("主机 {host_id} 未连接"))
-}
-
-/// 远程文件 stat（返回 mtime 秒, size 字节）。按方言。
-fn remote_stat(conn: &ssh::SshClient, path: &str) -> (u64, u64) {
-    let out = if is_win(&conn) {
-        conn.run(&format!(
-            "$i=Get-Item -LiteralPath {}; \"{{0}}`t{{1}}\" -f [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds, $i.Length",
-            powershell_quote(path)
-        ))
-    } else {
-        let pq = posix_quote(path);
-        conn.run(&format!(
-            "stat -c '%Y\\t%s' {pq} 2>/dev/null || stat -f '%m\\t%z' {pq} 2>/dev/null"
-        ))
-    }
-    .unwrap_or_default();
-    let parts: Vec<&str> = out.trim().split('\t').collect();
-    let mtime = parts.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let size = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    (mtime, size)
 }
 
 /// 远程非交互 shell（`sh -lc`）不会自动 source `~/.bashrc`——`~/.profile` 里通常只在

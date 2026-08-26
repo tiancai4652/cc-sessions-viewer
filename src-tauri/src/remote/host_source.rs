@@ -560,7 +560,7 @@ impl SessionSource for HostSource {
         // 输出 `mtime_s\t size\t id\t title_raw`（title_raw 可能为空）。
         let out = if self.is_win() {
             self.ssh(&format!(
-                "Get-ChildItem -Path {} -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue | % {{ \
+                "Get-ChildItem -Path \"{dir}\" -Recurse -File -Filter '*.jsonl' -ErrorAction SilentlyContinue | % {{ \
                  $id=[IO.Path]::GetFileNameWithoutExtension($_.FullName); \
                  $t=[int64]($_.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds; \
                  $v=''; \
@@ -574,8 +574,7 @@ impl SessionSource for HostSource {
                      elseif ($c -match '\"text\":\"[^\"]*\"') {{ $v=$matches[0] }} \
                    }} \
                  }} catch {{}}; \
-                 \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $t, $_.Length, $id, $v }}",
-                powershell_quote(&dir)
+                 \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $t, $_.Length, $id, $v }}"
             ))?
         } else {
             self.ssh(&format!(
