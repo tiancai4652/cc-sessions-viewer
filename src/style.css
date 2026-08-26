@@ -1258,6 +1258,10 @@ body.is-sidebar-resizing {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 分组标题下的项目整体缩进，形成「标题 → 内容」的层级，多主机时分得清归属。 */
+.proj-list .proj-item {
+  padding-left: 22px;
+}
 .proj-group-chevron {
   flex-shrink: 0;
   transition: transform 0.12s;
