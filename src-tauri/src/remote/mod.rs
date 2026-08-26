@@ -48,18 +48,24 @@ fn bin_paths() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
 /// 优先默认 PATH + 常见自定义安装目录（快，~100ms）；找不到才回退 rc_bootstrap
 /// （conda init + activate 约 2s，只在少见布局下触发）。
 pub fn resolve_agent_bins(host_id: &str, client: &ssh::SshClient, agents: &[String]) {
+    let win = is_win(client);
     let mut map = HashMap::new();
     for a in agents {
-        let fast = format!(
-            "command -v {a} 2>/dev/null || \
-             for d in \"$HOME/.local/bin\" \"$HOME/.opencode/bin\" \"$HOME/.grok/bin\" \
-                        \"$HOME/.codex/bin\" \"$HOME/.claude/local\" \"/usr/local/bin\" \"/usr/bin\"; do \
-               [ -x \"$d/{a}\" ] && echo \"$d/{a}\" && break; \
-             done"
-        );
+        // Windows：Get-Command 走 PATHEXT 自动补 .cmd/.exe 后缀。
+        let fast = if win {
+            format!("(Get-Command {a} -ErrorAction SilentlyContinue).Source")
+        } else {
+            format!(
+                "command -v {a} 2>/dev/null || \
+                 for d in \"$HOME/.local/bin\" \"$HOME/.opencode/bin\" \"$HOME/.grok/bin\" \
+                            \"$HOME/.codex/bin\" \"$HOME/.claude/local\" \"/usr/local/bin\" \"/usr/bin\"; do \
+                   [ -x \"$d/{a}\" ] && echo \"$d/{a}\" && break; \
+                 done"
+            )
+        };
         let mut path = client.run(&fast).ok().map(|o| o.trim().to_string()).filter(|p| !p.is_empty());
-        if path.is_none() {
-            // 兜底：完整用户 shell 环境里找（慢）。
+        if path.is_none() && !win {
+            // 兜底：完整用户 shell 环境里找（慢）。Windows 无 rc 文件，跳过。
             let slow = format!(". ~/.profile 2>/dev/null; . ~/.bashrc 2>/dev/null; command -v {a}");
             path = client.run(&slow).ok().map(|o| o.trim().to_string()).filter(|p| !p.is_empty());
         }
@@ -97,6 +103,10 @@ fn proxy_env() -> &'static Mutex<HashMap<String, String>> {
 /// 这样远程终端就像正常 ssh 登录一样拥有用户的完整 shell 环境，无需 app 针对性猜
 /// 哪些变量重要（之前只抓了 proxy，不够通用）。
 pub fn resolve_rc_env(host_id: &str, client: &ssh::SshClient) {
+    if is_win(client) {
+        // Windows 上环境是系统级，新 ssh 会话自然继承，不需要 rc 注入。
+        return;
+    }
     // 注意：rc 可能把 $HOME/.local/bin 加进 PATH，那里常有叫 `env` 的脚本会遮蔽系统
     // /usr/bin/env，所以用 printenv（可靠）。
     let base = client.run("printenv | sort").unwrap_or_default();
@@ -218,20 +228,31 @@ pub fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnec
     let client = Arc::new(client);
 
     // 探测远程可用 agent：文件型尝试列目录；opencode 尝试查库
+    let win = is_win(&client);
     let mut agents = Vec::new();
     for name in &["claude", "codex", "grok", "kimicode", "pi", "agy", "opencode"] {
         if *name == "opencode" {
-            let db = "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db";
-            if let Ok(out) = client.run(&format!("test -f {db} && echo ok")) {
+            let db = opencode_db_expr(win);
+            let probe = if win {
+                format!("if (Test-Path -LiteralPath \"{db}\") {{ 'ok' }}")
+            } else {
+                format!("test -f {db} && echo ok")
+            };
+            if let Ok(out) = client.run(&probe) {
                 if out.trim() == "ok" {
                     agents.push(name.to_string());
                 }
             }
             continue;
         }
-        let root = agent_root(name);
+        let root = agent_root(name, win);
         if !root.is_empty() {
-            if let Ok(out) = client.run(&format!("ls -d \"{root}\"/*/ 2>/dev/null | head -1")) {
+            let probe = if win {
+                format!("if (Test-Path -LiteralPath \"{root}\") {{ (Get-ChildItem -LiteralPath \"{root}\" -Directory | Select-Object -First 1).FullName }}")
+            } else {
+                format!("ls -d \"{root}\"/*/ 2>/dev/null | head -1")
+            };
+            if let Ok(out) = client.run(&probe) {
                 if !out.trim().is_empty() {
                     agents.push(name.to_string());
                 }
@@ -275,6 +296,137 @@ fn host_disconnect_inner(host_id: &str) {
     drop(removed);
 }
 
+/// 探测 Tailscale 网络里的设备（排除本机），用于一键添加远程主机。
+/// 返回空 devices = 本机没跑 Tailscale 或 CLI 不可用。
+#[tauri::command]
+pub fn tailscale_scan() -> Result<crate::types::TailscaleScanResult, String> {
+    let local_username = get_local_username();
+    let Some(bin) = tailscale_bin() else {
+        return Ok(crate::types::TailscaleScanResult {
+            local_username,
+            devices: Vec::new(),
+        });
+    };
+    let out = std::process::Command::new(&bin)
+        .arg("status")
+        .arg("--json")
+        .output()
+        .map_err(|e| format!("tailscale 执行失败: {e}"))?;
+    if !out.status.success() {
+        return Ok(crate::types::TailscaleScanResult {
+            local_username,
+            devices: Vec::new(),
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("tailscale 结果解析失败: {e}"))?;
+    let self_id = v
+        .get("Self")
+        .and_then(|s| s.get("ID"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut devices = Vec::new();
+    if let Some(peers) = v.get("Peer").and_then(Value::as_object) {
+        for p in peers.values() {
+            if p.get("ID").and_then(Value::as_str) == Some(self_id) {
+                continue;
+            }
+            let host_name = p
+                .get("HostName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let dns_name = p
+                .get("DNSName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_string();
+            let os = p.get("OS").and_then(Value::as_str).unwrap_or("").to_string();
+            let ip = p
+                .get("TailscaleIPs")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let online = p.get("Online").and_then(Value::as_bool).unwrap_or(false);
+            // 自动验证：在线设备用本机用户名试一次 ssh，通了说明「用户名+密钥」已就绪，
+            // 可一键添加连接；没通则提示用户去配置（这是唯一无法凭空拿到的一步）。
+            let ssh_ready = online && !local_username.is_empty() && probe_ssh(&local_username, &ip);
+            devices.push(crate::types::TailscaleDevice {
+                host_name,
+                dns_name,
+                os,
+                ip,
+                online,
+                ssh_ready,
+            });
+        }
+    }
+    devices.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+    Ok(crate::types::TailscaleScanResult {
+        local_username,
+        devices,
+    })
+}
+
+/// 用指定用户名对主机做一次快速 ssh 探测（BatchMode=yes，3 秒超时）。
+/// 返回 true = 该用户名存在且密钥可用（host key 也已接受）。
+fn probe_ssh(username: &str, host: &str) -> bool {
+    let status = std::process::Command::new("ssh")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=3")
+        .arg(format!("{username}@{host}"))
+        .arg("echo")
+        .arg("ok")
+        .stdin(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    }
+}
+
+fn get_local_username() -> String {
+    std::process::Command::new("whoami")
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// 定位 tailscale CLI：先 macOS 官方 App 内置路径，再 PATH。
+fn tailscale_bin() -> Option<PathBuf> {
+    for c in [
+        PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+        PathBuf::from("/usr/local/bin/tailscale"),
+    ] {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-lc").arg("command -v tailscale 2>/dev/null");
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
 /// 返回已连接主机的 ssh target（用于 PTY 中构造 ssh 命令）。
 pub fn host_target(host_id: &str) -> Result<String, String> {
     let conns = connections().lock().map_err(|e| e.to_string())?;
@@ -284,16 +436,42 @@ pub fn host_target(host_id: &str) -> Result<String, String> {
     Ok(conn.target().to_string())
 }
 
-fn agent_root(agent: &str) -> &'static str {
-    match agent {
-        "claude" => "$HOME/.claude/projects",
-        "codex" => "$HOME/.codex/sessions",
-        "grok" => "${GROK_HOME:-$HOME/.grok}/sessions",
-        "kimi" | "kimicode" => "$HOME/.kimicode/projects",
-        "pi" => "$HOME/.pi/sessions",
-        "agy" => "$HOME/.gemini/antigravity-cli/brain",
-        _ => "",
+fn agent_root(agent: &str, win: bool) -> &'static str {
+    if win {
+        match agent {
+            "claude" => "$env:USERPROFILE\\.claude\\projects",
+            "codex" => "$env:USERPROFILE\\.codex\\sessions",
+            "grok" => "$env:USERPROFILE\\.grok\\sessions",
+            "kimi" | "kimicode" => "$env:USERPROFILE\\.kimicode\\projects",
+            "pi" => "$env:USERPROFILE\\.pi\\sessions",
+            "agy" => "$env:USERPROFILE\\.gemini\\antigravity-cli\\brain",
+            _ => "",
+        }
+    } else {
+        match agent {
+            "claude" => "$HOME/.claude/projects",
+            "codex" => "$HOME/.codex/sessions",
+            "grok" => "${GROK_HOME:-$HOME/.grok}/sessions",
+            "kimi" | "kimicode" => "$HOME/.kimicode/projects",
+            "pi" => "$HOME/.pi/sessions",
+            "agy" => "$HOME/.gemini/antigravity-cli/brain",
+            _ => "",
+        }
     }
+}
+
+/// opencode 远程库路径表达式（按方言）。
+fn opencode_db_expr(win: bool) -> &'static str {
+    if win {
+        "$env:LOCALAPPDATA\\opencode\\opencode.db"
+    } else {
+        "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
+    }
+}
+
+/// 判断连接方言是否为 Windows PowerShell。
+fn is_win(client: &ssh::SshClient) -> bool {
+    client.dialect() == ssh::Dialect::Windows
 }
 
 // ---- resolve_source 路由 ----
@@ -332,10 +510,11 @@ pub fn remote_search(
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
+    let win = is_win(&conn);
 
     // opencode：SQL 库，用 instr(lower(...)) 找命中会话（与本地 contains_text 一致）
     if agent == "opencode" {
-        let db = "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db";
+        let db = opencode_db_expr(win);
         let q = query.to_lowercase();
         let pk = project_key.unwrap_or("");
         let sql = format!(
@@ -377,20 +556,38 @@ pub fn remote_search(
         return Ok(hits);
     }
 
-    let root = agent_root(agent);
+    let root = agent_root(agent, win);
     if root.is_empty() {
         return Err("此 agent 暂不支持远程搜索".to_string());
     }
-    let dir = match project_key {
-        Some(pk) => format!("{root}/{pk}"),
-        None => root.to_string(),
+    // Windows 的 root 含 `$env:` 变量，先展开成绝对路径（单引号里变量不展开）。
+    let root_abs = if win {
+        conn.run(&format!("echo {root}"))
+            .map(|o| o.trim().replace('\\', "/"))
+            .unwrap_or_else(|_| root.to_string())
+    } else {
+        root.to_string()
     };
-    // grep 搜索所有 .jsonl（大小写不敏感，只返回文件名）
-    let grep_cmd = format!("grep -ril --include='*.jsonl' {} {dir} 2>/dev/null | head -200", shell_quote(query));
-    let out = conn.run(&grep_cmd)?;
+    let dir = match project_key {
+        Some(pk) => format!("{root_abs}/{pk}"),
+        None => root_abs.clone(),
+    };
+    // 搜索所有 .jsonl（大小写不敏感，只返回文件路径）
+    let out = if win {
+        conn.run(&format!(
+            "Get-ChildItem -Path {} -Recurse -File -Filter '*.jsonl' | \
+             Select-String -Pattern {} -SimpleMatch -List | \
+             Select-Object -First 200 | % {{ $_.Path }}",
+            powershell_quote(&dir),
+            powershell_quote(query),
+        ))?
+    } else {
+        let grep_cmd = format!("grep -ril --include='*.jsonl' {} {dir} 2>/dev/null | head -200", shell_quote(query));
+        conn.run(&grep_cmd)?
+    };
     let mut hits = Vec::new();
     for line in out.lines() {
-        let path = line.trim();
+        let path = line.trim().replace('\\', "/");
         if path.is_empty() {
             continue;
         }
@@ -402,24 +599,19 @@ pub fn remote_search(
         // 远程 cat 文件到本地临时文件，解析 search hit
         // 简化：返回基本命中信息，前端打开后精确匹配
         let file_name = format!("{id}.jsonl");
-        // 获取 mtime 和 size（远程自适配 GNU/BSD stat）
-        let pq = shell_quote(path);
-        let stat_cmd = format!("stat -c '%Y\\t%s' {pq} 2>/dev/null || stat -f '%m\\t%z' {pq} 2>/dev/null");
-        let stat_out = conn.run(&stat_cmd).unwrap_or_default();
-        let parts: Vec<&str> = stat_out.trim().split('\t').collect();
-        let mtime = parts.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1000;
-        let size = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        // 获取 mtime 和 size
+        let (mt_s, size) = remote_stat(conn, &path);
         hits.push(crate::types::SearchHit {
             project_key: project_key.unwrap_or("").to_string(),
             project_display: project_key.unwrap_or("").to_string(),
             session: crate::types::SessionMeta {
                 id,
                 file_name,
-                path: path.to_string(),
+                path,
                 title: String::new(),
                 cwd: None,
                 created: None,
-                modified: mtime,
+                modified: mt_s * 1000,
                 size,
                 message_count: 0,
                 pi_branch_count: None,
@@ -443,38 +635,70 @@ pub fn remote_search(
 }
 
 /// 远程回收站操作（软删 / 列出 / 恢复 / 永久删除 / 清空）。
-/// 回收站目录：`~/.claude/.session-viewer-trash/`。
+/// 回收站目录：`~/.claude/.session-viewer-trash/`（POSIX）或 `$env:USERPROFILE\.claude\.session-viewer-trash`（Windows）。
 pub fn remote_trash_exec(host_id: &str, method: &str, trash_file: &str, _extra: &str) -> Result<(), String> {
     let conns = connections().lock().map_err(|e| e.to_string())?;
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let trash_dir = "$HOME/.claude/.session-viewer-trash";
+    let win = is_win(&conn);
+    let trash_dir = if win {
+        "$env:USERPROFILE\\.claude\\.session-viewer-trash"
+    } else {
+        "$HOME/.claude/.session-viewer-trash"
+    };
     match method {
         "soft_delete" => {
-            let p = shell_quote(trash_file);
-            conn.run_ok(&format!("mkdir -p {trash_dir} && mv {p} {trash_dir}/"))?;
+            let p = if win { powershell_quote(trash_file) } else { posix_quote(trash_file) };
+            if win {
+                conn.run_ok(&format!("New-Item -ItemType Directory -Force -Path \"{trash_dir}\" | Out-Null; Move-Item -Force -LiteralPath {p} \"{trash_dir}/\" 2>$null"))?;
+            } else {
+                conn.run_ok(&format!("mkdir -p {trash_dir} && mv {p} {trash_dir}/"))?;
+            }
         }
         "restore" => {
-            // 读取 meta 文件获取原路径
             let base = trash_file.trim_end_matches(".meta");
-            let meta_path = shell_quote(&format!("{trash_dir}/{base}.meta"));
-            let meta = conn.run(&format!("cat {meta_path} 2>/dev/null"))?;
+            let meta_path = if win {
+                powershell_quote(&format!("{trash_dir}/{base}.meta"))
+            } else {
+                posix_quote(&format!("{trash_dir}/{base}.meta"))
+            };
+            let meta = if win {
+                conn.run(&format!("Get-Content -Raw -LiteralPath {meta_path}"))?
+            } else {
+                conn.run(&format!("cat {meta_path} 2>/dev/null"))?
+            };
             let meta: Value = serde_json::from_str(meta.trim()).map_err(|_| "远程 meta 缺失".to_string())?;
             let original = meta.get("originalPath").and_then(Value::as_str).ok_or("meta 缺 originalPath")?;
             let data = format!("{trash_dir}/{base}.jsonl");
-            let d = shell_quote(&data);
-            let o = shell_quote(original);
-            let parent = shell_quote(original.rsplit('/').next().unwrap_or("."));
-            let meta_rm = shell_quote(&format!("{trash_dir}/{base}.meta"));
-            conn.run_ok(&format!("mkdir -p {parent} && mv {d} {o} && rm -f {meta_rm}"))?;
+            let d = if win { powershell_quote(&data) } else { posix_quote(&data) };
+            let o = if win { powershell_quote(original) } else { posix_quote(original) };
+            let parent = if win { powershell_quote(original.rsplit('/').next().unwrap_or(".")) } else { posix_quote(original.rsplit('/').next().unwrap_or(".")) };
+            let meta_rm = if win { powershell_quote(&format!("{trash_dir}/{base}.meta")) } else { posix_quote(&format!("{trash_dir}/{base}.meta")) };
+            if win {
+                conn.run_ok(&format!(
+                    "New-Item -ItemType Directory -Force -Path {parent} | Out-Null; \
+                     Move-Item -Force -LiteralPath {d} {o}; \
+                     Remove-Item -Force -LiteralPath {meta_rm}"
+                ))?;
+            } else {
+                conn.run_ok(&format!("mkdir -p {parent} && mv {d} {o} && rm -f {meta_rm}"))?;
+            }
         }
         "permanent_delete" => {
-            let p = shell_quote(trash_file);
-            conn.run_ok(&format!("rm -f {p}"))?;
+            let p = if win { powershell_quote(trash_file) } else { posix_quote(trash_file) };
+            if win {
+                conn.run_ok(&format!("Remove-Item -Force -LiteralPath {p}"))?;
+            } else {
+                conn.run_ok(&format!("rm -f {p}"))?;
+            }
         }
         "empty" => {
-            conn.run_ok(&format!("rm -rf {trash_dir}/*"))?;
+            if win {
+                conn.run_ok(&format!("Get-ChildItem -LiteralPath \"{trash_dir}\" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force"))?;
+            } else {
+                conn.run_ok(&format!("rm -rf {trash_dir}/*"))?;
+            }
         }
         _ => return Err("未知回收站操作".to_string()),
     }
@@ -487,17 +711,30 @@ pub fn remote_trash_list(host_id: &str) -> Result<Vec<crate::types::TrashItem>, 
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let trash_dir = "$HOME/.claude/.session-viewer-trash";
+    let win = is_win(&conn);
+    let trash_dir = if win {
+        "$env:USERPROFILE\\.claude\\.session-viewer-trash"
+    } else {
+        "$HOME/.claude/.session-viewer-trash"
+    };
     // 列出回收站目录中的 .jsonl 文件 + meta 文件
-    let out = conn.run(&format!("ls -1 {trash_dir}/*.jsonl 2>/dev/null; ls -1 {trash_dir}/*.meta 2>/dev/null"))?;
+    let out = if win {
+        conn.run(&format!("Get-ChildItem -LiteralPath \"{trash_dir}\" -File | % {{ $_.FullName }}"))?
+    } else {
+        conn.run(&format!("ls -1 {trash_dir}/*.jsonl 2>/dev/null; ls -1 {trash_dir}/*.meta 2>/dev/null"))?
+    };
     let mut items = Vec::new();
     for line in out.lines() {
-        let line = line.trim();
+        let line = line.trim().replace('\\', "/");
         if line.is_empty() { continue; }
         if line.ends_with(".meta") {
             // 读取 meta 获取原始信息
-            let lq = shell_quote(line);
-            let meta = conn.run(&format!("cat {lq} 2>/dev/null")).unwrap_or_default();
+            let lq = if win { powershell_quote(&line) } else { posix_quote(&line) };
+            let meta = if win {
+                conn.run(&format!("Get-Content -Raw -LiteralPath {lq}")).unwrap_or_default()
+            } else {
+                conn.run(&format!("cat {lq} 2>/dev/null")).unwrap_or_default()
+            };
             if let Ok(m) = serde_json::from_str::<Value>(&meta) {
                 let agent = m.get("agent").and_then(Value::as_str).unwrap_or("claude").to_string();
                 let original_path = m.get("originalPath").and_then(Value::as_str).unwrap_or("").to_string();
@@ -505,15 +742,7 @@ pub fn remote_trash_list(host_id: &str) -> Result<Vec<crate::types::TrashItem>, 
                 // 找对应的 .jsonl 文件
                 let base = line.trim_end_matches(".meta");
                 let data_file = format!("{base}.jsonl");
-                let dq = shell_quote(&data_file);
-                let stat_cmd = if cfg!(target_os = "macos") {
-                    format!("stat -f '%m\\t%z' {dq} 2>/dev/null")
-                } else {
-                    format!("stat -c '%Y\\t%s' {dq} 2>/dev/null")
-                };
-                let stat_out = conn.run(&stat_cmd).unwrap_or_default();
-                let parts: Vec<&str> = stat_out.trim().split('\t').collect();
-                let size = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let (_mt, size) = remote_stat(&conn, &data_file);
                 let id = base.rsplit('/').next().unwrap_or("").to_string();
                 items.push(crate::types::TrashItem {
                     trash_file: id,
@@ -539,8 +768,11 @@ pub fn remote_check_dir(host_id: &str, path: &str) -> Result<bool, String> {
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let pq = shell_quote(path);
-    let out = conn.run(&format!("test -d {pq} && echo ok"))?;
+    let out = if is_win(&conn) {
+        conn.run(&format!("if (Test-Path -LiteralPath {} -PathType Container) {{ 'ok' }}", powershell_quote(path)))?
+    } else {
+        conn.run(&format!("test -d {} && echo ok", posix_quote(path)))?
+    };
     Ok(out.trim() == "ok")
 }
 
@@ -556,8 +788,14 @@ fn connected_client(host_id: &str) -> Result<Arc<ssh::SshClient>, String> {
 /// 远程目录内容（子目录 + 文件），用于服务器文件夹浏览器。
 pub fn remote_list_dir(host_id: &str, path: &str) -> Result<Vec<crate::types::RemoteDirEntry>, String> {
     let conn = connected_client(host_id)?;
-    let pq = shell_quote(path);
-    let out = conn.run(&format!("ls -1ap {pq} 2>/dev/null"))?;
+    let out = if is_win(&conn) {
+        conn.run(&format!(
+            "Get-ChildItem -LiteralPath {} -Force | % {{ if ($_.PSIsContainer) {{ $_.Name + '/' }} else {{ $_.Name }} }}",
+            powershell_quote(path)
+        ))?
+    } else {
+        conn.run(&format!("ls -1ap {} 2>/dev/null", posix_quote(path)))?
+    };
     let mut entries = Vec::new();
     for line in out.lines() {
         let line = line.trim();
@@ -575,24 +813,32 @@ pub fn remote_list_dir(host_id: &str, path: &str) -> Result<Vec<crate::types::Re
     Ok(entries)
 }
 
-/// 远程目录列举（带 size / mtime），供文件浏览器用。单次 SSH 往返：`find` 列直接子项，
-/// shell 循环逐项 `stat`（GNU `-c` 与 BSD `-f` 兼容），以 TAB 分隔输出后解析。
+/// 远程目录列举（带 size / mtime），供文件浏览器用。以 TAB 分隔输出后解析。
 pub fn remote_list_dir_detailed(
     host_id: &str,
     path: &str,
     max_entries: usize,
 ) -> Result<Vec<FileTreeEntry>, String> {
     let conn = connected_client(host_id)?;
-    let pq = shell_quote(path);
-    let script = format!(
-        "find {pq} -maxdepth 1 -mindepth 1 | while IFS= read -r f; do \
-         b=${{f##*/}}; \
-         if [ -d \"$f\" ]; then t=dir; else t=file; fi; \
-         sz=$(stat -c %s \"$f\" 2>/dev/null || stat -f %z \"$f\"); \
-         mt=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); \
-         printf '%s\\t%s\\t%s\\t%s\\n' \"$b\" \"$t\" \"$sz\" \"$mt\"; \
-         done"
-    );
+    let script = if is_win(&conn) {
+        format!(
+            "Get-ChildItem -LiteralPath {} -Force | % {{ \
+             $t = if ($_.PSIsContainer) {{ 'dir' }} else {{ 'file' }}; \
+             \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $_.Name, $t, $_.Length, [int64]$_.LastWriteTime.ToUnixTimeSeconds() }}",
+            powershell_quote(path)
+        )
+    } else {
+        let pq = posix_quote(path);
+        format!(
+            "find {pq} -maxdepth 1 -mindepth 1 | while IFS= read -r f; do \
+             b=${{f##*/}}; \
+             if [ -d \"$f\" ]; then t=dir; else t=file; fi; \
+             sz=$(stat -c %s \"$f\" 2>/dev/null || stat -f %z \"$f\"); \
+             mt=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); \
+             printf '%s\\t%s\\t%s\\t%s\\n' \"$b\" \"$t\" \"$sz\" \"$mt\"; \
+             done"
+        )
+    };
     let out = conn.run(&script)?;
     let mut entries = Vec::new();
     for line in out.lines() {
@@ -628,22 +874,32 @@ pub fn remote_list_dir_detailed(
     Ok(entries)
 }
 
-/// 远程文本文件读取（SSH `cat`），超 `max_bytes` 用 `head -c` 截断。首 8KB 检出 NUL 判定
-/// 为二进制（不可文本预览）。
+/// 远程文本文件读取，超 `max_bytes` 截断。POSIX 用 `head -c`；Windows 用 Get-Content 后本地截断。
+/// 首 8KB 检出 NUL 判定为二进制（不可文本预览）。
 pub fn remote_read_text_file(
     host_id: &str,
     path: &str,
     max_bytes: usize,
 ) -> Result<TextFileContent, String> {
     let conn = connected_client(host_id)?;
-    let pq = shell_quote(path);
-    let size_cmd = format!("stat -c %s {pq} 2>/dev/null || stat -f %z {pq}");
-    let size = conn
-        .run(&size_cmd)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let body = conn.run(&format!("head -c {max_bytes} {pq}"))?;
+    let size = if is_win(&conn) {
+        conn.run(&format!("(Get-Item -LiteralPath {}).Length", powershell_quote(path)))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    } else {
+        let pq = posix_quote(path);
+        conn.run(&format!("stat -c %s {pq} 2>/dev/null || stat -f %z {pq}"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let body = if is_win(&conn) {
+        conn.run(&format!("Get-Content -Raw -Encoding UTF8 -LiteralPath {}", powershell_quote(path)))?
+    } else {
+        conn.run(&format!("head -c {max_bytes} {}", posix_quote(path)))?
+    };
+    let body = body.chars().take(max_bytes).collect::<String>();
     let binary = body.bytes().take(8192).any(|b| b == 0);
     Ok(TextFileContent {
         content: body,
@@ -655,8 +911,23 @@ pub fn remote_read_text_file(
 /// 远程目录下的 JSONL 会话统计（count, last_mtime_ms）。书签目录用。
 pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), String> {
     let conn = connected_client(host_id)?;
-    let pq = shell_quote(path);
-    let out = conn.run(&format!("find {pq} -maxdepth 4 -name '*.jsonl' 2>/dev/null"))?;
+    let out = if is_win(&conn) {
+        conn.run(&format!(
+            "$f = Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl'; \
+             $cnt = @($f).Count; $last = 0; \
+             foreach ($i in $f) {{ $t = [int64]$i.LastWriteTime.ToUnixTimeSeconds(); if ($t -gt $last) {{ $last = $t }} }}; \
+             \"$cnt`t$last\"",
+            powershell_quote(path)
+        ))?
+    } else {
+        conn.run(&format!("find {} -maxdepth 4 -name '*.jsonl' 2>/dev/null", posix_quote(path)))?
+    };
+    if is_win(&conn) {
+        let parts: Vec<&str> = out.trim().split('\t').collect();
+        let count = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let last = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        return Ok((count, last * 1000));
+    }
     let mut count = 0usize;
     let mut last = 0u64;
     for f in out.lines() {
@@ -665,12 +936,7 @@ pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), Strin
             continue;
         }
         count += 1;
-        let fq = shell_quote(f);
-        let mt = conn
-            .run(&format!("stat -c '%Y' {fq} 2>/dev/null || stat -f '%m' {fq} 2>/dev/null"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let (mt, _) = remote_stat(&conn, f);
         if mt > last {
             last = mt;
         }
@@ -686,26 +952,22 @@ pub fn remote_list_sessions_in_dir(
     limit: usize,
 ) -> Result<crate::types::SessionPage, String> {
     let conn = connected_client(host_id)?;
-    let pq = shell_quote(path);
-    let out = conn.run(&format!("find {pq} -maxdepth 4 -name '*.jsonl' 2>/dev/null"))?;
+    let out = if is_win(&conn) {
+        conn.run(&format!(
+            "Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl' | % {{ $_.FullName }}",
+            powershell_quote(path)
+        ))?
+    } else {
+        conn.run(&format!("find {} -maxdepth 4 -name '*.jsonl' 2>/dev/null", posix_quote(path)))?
+    };
     let mut files: Vec<(String, u64, u64)> = Vec::new(); // (path, mtime_ms, size)
     for f in out.lines() {
-        let f = f.trim();
+        let f = f.trim().replace('\\', "/");
         if f.is_empty() {
             continue;
         }
-        let fq = shell_quote(f);
-        let stat = conn
-            .run(&format!("stat -c '%Y\\t%s' {fq} 2>/dev/null || stat -f '%m\\t%z' {fq} 2>/dev/null"))
-            .unwrap_or_default();
-        let sp: Vec<&str> = stat.trim().split('\t').collect();
-        let mt = sp
-            .first()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1000;
-        let size = sp.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        files.push((f.to_string(), mt, size));
+        let (mt_s, size) = remote_stat(&conn, &f);
+        files.push((f, mt_s * 1000, size));
     }
     files.sort_by_key(|b| std::cmp::Reverse(b.1));
     let total = files.len();
@@ -747,6 +1009,64 @@ pub fn remote_list_sessions_in_dir(
 /// POSIX shell 单引号转义。
 pub fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// PowerShell 单引号转义（`'` → `''`）。
+pub fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// 把 AgentCommand 序列化为 PowerShell 调用字符串（`& '<program>' '<arg1>' ...`）。
+pub fn ps_agent_command(cmd: &crate::agent_command::AgentCommand) -> String {
+    let mut parts = Vec::with_capacity(1 + cmd.args().len() + usize::from(cmd.has_extra_args()));
+    parts.push(format!("& {}", powershell_quote(cmd.program())));
+    parts.extend(cmd.args().iter().map(|a| powershell_quote(a)));
+    if cmd.has_extra_args() {
+        parts.push(cmd.extra_args().to_string());
+    }
+    parts.join(" ")
+}
+
+/// 把 PS 脚本包成远程命令 argv（`powershell -NoProfile -EncodedCommand <b64>`），
+/// 作为 ssh 的单个参数传入。用于 spawn / chat 等需要在 Windows 目标跑脚本的场景。
+pub fn powershell_remote_argv(script: &str) -> String {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    let utf16le: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    format!("powershell -NoProfile -EncodedCommand {}", B64.encode(utf16le))
+}
+
+/// 已连接主机的 shell 方言。
+pub fn host_dialect(host_id: &str) -> Result<ssh::Dialect, String> {
+    connections()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(host_id)
+        .map(|c| c.dialect())
+        .ok_or_else(|| format!("主机 {host_id} 未连接"))
+}
+
+/// 远程文件 stat（返回 mtime 秒, size 字节）。按方言。
+fn remote_stat(conn: &ssh::SshClient, path: &str) -> (u64, u64) {
+    let out = if is_win(&conn) {
+        conn.run(&format!(
+            "$i=Get-Item -LiteralPath {}; \"{{0}}`t{{1}}\" -f [int64]$i.LastWriteTime.ToUnixTimeSeconds(), $i.Length",
+            powershell_quote(path)
+        ))
+    } else {
+        let pq = posix_quote(path);
+        conn.run(&format!(
+            "stat -c '%Y\\t%s' {pq} 2>/dev/null || stat -f '%m\\t%z' {pq} 2>/dev/null"
+        ))
+    }
+    .unwrap_or_default();
+    let parts: Vec<&str> = out.trim().split('\t').collect();
+    let mtime = parts.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let size = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (mtime, size)
 }
 
 /// 远程非交互 shell（`sh -lc`）不会自动 source `~/.bashrc`——`~/.profile` 里通常只在

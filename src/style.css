@@ -5488,6 +5488,18 @@ body.is-tab-reordering * {
 .host-item-status.on::before {
   background: var(--status-done);
 }
+.host-item-status.warn {
+  color: var(--warning, #b7791f);
+}
+.host-item-status.warn::before {
+  background: var(--warning, #b7791f);
+}
+.ts-warn-hint {
+  color: var(--text-mute);
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.4;
+}
 .host-item-meta {
   margin-top: 3px;
   font-size: 11.5px;
@@ -5506,6 +5518,26 @@ body.is-tab-reordering * {
 .host-item-actions .btn {
   padding: 4px 10px;
   font-size: 11.5px;
+}
+.ts-scan {
+  margin-bottom: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.ts-scan-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ts-scan-hint {
+  flex: 1;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-mute);
+}
+.ts-list {
+  max-height: 220px;
 }
 .host-form {
   margin-bottom: 14px;

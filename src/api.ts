@@ -32,6 +32,7 @@ import type {
   RemoteDirEntry,
   FileTreeEntry,
   TextFileContent,
+  TailscaleScanResult,
 } from './types'
 import { activeHostId } from './hostState'
 
@@ -705,3 +706,6 @@ export const hostConnect = (hostId: string) =>
 
 /** 断开远程主机连接（幂等）。 */
 export const hostDisconnect = (hostId: string) => invoke<void>('host_disconnect', { hostId })
+
+/** 探测 Tailscale 网络里的设备（排除本机）。返回空数组 = 未跑 Tailscale / CLI 不可用。 */
+export const tailscaleScan = () => invoke<TailscaleScanResult>('tailscale_scan')

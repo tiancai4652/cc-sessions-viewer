@@ -130,3 +130,34 @@ App 通过 `ssh -o ControlMaster` 长连接复用 TCP 通道，在**远程**执�
 | opencode 缺失 | 远程装了 `sqlite3` 吗？db 文件在吗？ |
 | 搜索无结果 | 换个更短关键词；远程确实有内容？ |
 | Resume 打不开 | 远程装了对应 CLI（`claude` / `codex` 等）且命令在 PATH？ |
+
+---
+
+## 八、用 Tailscale 一键连接你自己的设备
+
+如果你在多台设备上装了 **Tailscale** 并登录同一账号，App 可以自动发现设备并
+一键连上，不用手动填 IP / 主机名。
+
+**给不懂命令的用户**：直接看小白版教程 `tailscale-quickstart.md`，跟着点
+就行（含：怎么开「远程登录」、怎么放钥匙、怎么扫描连接、常见问题）。
+
+下面给**技术用户**的要点：
+
+```bash
+# 目标设备（被访问方）一次性前置：
+# 1) 装 Tailscale 并登录（同一账号）——设备互通即可，无需装本 App
+# 2) 开 SSH 服务：
+#    macOS：系统设置 → 通用 → 共享 → 「远程登录」
+#    Linux：sudo systemctl enable --now ssh
+# 3) 放好你的公钥（在「跑 App 的本机」执行）：
+ssh-copy-id 用户名@目标设备名
+```
+
+- 目标设备支持 **Linux / macOS / Windows（原生）**。Windows 由 App 自动识别为
+  PowerShell 并原生读取（配置步骤见 `device-ai-setup.md` 的 Windows 分支）。
+- App 侧：远程主机管理 → **「扫描 Tailscale 设备」** → 每台设备带 SSH 状态徽章
+  （SSH 就绪 / 需配置 SSH / 离线）→ 点「添加并连接」。设备名、IP、用户名会
+  自动预填（用户名取本机 `whoami`，不同名时编辑主机改一下）。
+- App 拿不到目标系统的登录用户名，这是唯一需要手动补的一步（Tailscale 只提供
+  设备名和 IP）。
+- 技术细节与可行性见 `tailscale-integration.md`。

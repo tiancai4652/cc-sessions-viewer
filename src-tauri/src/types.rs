@@ -695,6 +695,27 @@ pub struct HostConnectResult {
     pub agents: Vec<String>,
 }
 
+/// Tailscale 网络里探测到的一台设备（用于一键添加远程主机）。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleDevice {
+    pub host_name: String,
+    pub dns_name: String,
+    pub os: String,
+    pub ip: String,
+    pub online: bool,
+    /// 是否已用「本机用户名」成功 ssh 探测（= 该用户名+密钥就绪，可一键连接）。
+    pub ssh_ready: bool,
+}
+
+/// tailscale_scan 的返回：本机用户名（用于预填 ssh 目标）+ 设备列表。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleScanResult {
+    pub local_username: String,
+    pub devices: Vec<TailscaleDevice>,
+}
+
 // ---- CLI 环境检测 ----
 
 #[derive(Serialize, Clone)]

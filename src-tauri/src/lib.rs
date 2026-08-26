@@ -1528,6 +1528,26 @@ fn remote_spawn_command(
     cwd: &str,
     command: AgentCommand,
 ) -> Result<AgentCommand, String> {
+    let target = remote::host_target(host_id)?;
+    // Windows 目标：远程落在 PowerShell，直接构造 PS 脚本。
+    if remote::host_dialect(host_id)? == remote::ssh::Dialect::Windows {
+        let bin = remote::agent_bin(host_id, agent);
+        let cmd = if let Some(b) = &bin {
+            command.with_program(b.clone())
+        } else {
+            command
+        };
+        let ps = format!(
+            "Set-Location -LiteralPath {}; {}",
+            remote::powershell_quote(cwd),
+            remote::ps_agent_command(&cmd)
+        );
+        return Ok(AgentCommand::new("ssh")
+            .arg("-o").arg("BatchMode=yes")
+            .arg("-t")
+            .arg(target)
+            .arg(remote::powershell_remote_argv(&ps)));
+    }
     let bin = remote::agent_bin(host_id, agent);
     let cli = if let Some(b) = &bin {
         command.with_program(b.clone()).to_posix_shell()
@@ -1542,7 +1562,6 @@ fn remote_spawn_command(
     } else {
         format!("{proxy}{}{cd}{cli}", remote::rc_bootstrap())
     };
-    let target = remote::host_target(host_id)?;
     Ok(AgentCommand::new("ssh")
         .arg("-o")
         .arg("BatchMode=yes")
@@ -2809,6 +2828,7 @@ pub fn run() {
             remote::host_remove,
             remote::host_connect,
             remote::host_disconnect,
+            remote::tailscale_scan,
             remote_list_dir,
             list_dir_files,
             read_text_file,

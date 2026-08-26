@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import type { Host } from '../types'
+import type { Host, TailscaleDevice } from '../types'
 import { t } from '../i18n'
 import * as api from '../api'
 import { activeHostId, refreshHosts } from '../hostState'
@@ -19,6 +19,51 @@ const editing = ref<Host | null>(null)
 const isNew = ref(false)
 const error = ref('')
 const okMsg = ref('')
+
+// ---- Tailscale 设备扫描 ----
+const tsDevices = ref<TailscaleDevice[]>([])
+const tsUsername = ref('')
+const tsScanning = ref(false)
+const tsScanned = ref(false)
+const tsError = ref('')
+
+async function scanTailscale() {
+  tsError.value = ''
+  tsScanning.value = true
+  try {
+    const result = await api.tailscaleScan()
+    tsDevices.value = result.devices
+    tsUsername.value = result.localUsername
+    tsScanned.value = true
+  } catch (e) {
+    tsError.value = String(e)
+  } finally {
+    tsScanning.value = false
+  }
+}
+
+async function addFromTailscale(d: TailscaleDevice) {
+  error.value = ''
+  okMsg.value = ''
+  const name = d.hostName || d.dnsName
+  const host: Host = {
+    id: `${name.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${Date.now()}`,
+    name,
+    group: 'Tailscale',
+    sshTarget: tsUsername.value ? `${tsUsername.value}@${d.dnsName || d.ip}` : (d.dnsName || d.ip),
+    port: null,
+    agents: [],
+    lastSeen: 0,
+  }
+  try {
+    await api.hostSave(host)
+    await refreshHosts()
+    emit('switch-host', host.id)
+    emit('close')
+  } catch (e) {
+    error.value = t('host.error.save', { err: String(e) })
+  }
+}
 
 function blankHost(): Host {
   return {
@@ -146,6 +191,44 @@ function connectAndUse(h: Host) {
               <button class="btn" @click="startEdit(h)">{{ t('host.edit') }}</button>
               <button class="btn danger" @click="removeHost(h)">{{ t('host.delete') }}</button>
             </div>
+          </div>
+        </div>
+
+        <div class="ts-scan">
+          <div class="ts-scan-head">
+            <button class="btn" :disabled="tsScanning" @click="scanTailscale">
+              {{ tsScanning ? '…' : t('host.scanTailscale') }}
+            </button>
+            <span class="ts-scan-hint">{{ t('host.tailscaleHint') }}</span>
+          </div>
+          <div v-if="tsError" class="host-error">{{ tsError }}</div>
+          <div v-if="tsDevices.length" class="host-list ts-list">
+            <div v-for="d in tsDevices" :key="d.dnsName || d.ip" class="host-item">
+              <div class="host-item-main">
+                <div class="host-item-title">
+                  <span class="host-item-name">{{ d.hostName }}</span>
+                  <span class="host-item-group">{{ d.os }}</span>
+                  <span
+                    class="host-item-status"
+                    :class="d.online && d.sshReady ? 'on' : d.online ? 'warn' : ''"
+                  >
+                    {{ !d.online ? t('host.tailscaleOffline') : d.sshReady ? t('host.tailscaleReady') : t('host.tailscaleNotReady') }}
+                  </span>
+                </div>
+                <div class="host-item-meta">{{ d.dnsName || d.ip }}</div>
+                <div v-if="d.online && !d.sshReady" class="host-item-meta ts-warn-hint">
+                  {{ t('host.tailscaleNotReadyHint') }}
+                </div>
+              </div>
+              <div class="host-item-actions">
+                <button class="btn primary" :disabled="!d.online" @click="addFromTailscale(d)">
+                  {{ t('host.tailscaleAdd') }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div v-else-if="tsScanned && !tsScanning" class="host-empty">
+            {{ t('host.tailscaleNoDevices') }}
           </div>
         </div>
 

@@ -26,6 +26,23 @@ export interface RemoteDirEntry {
   isDir: boolean
 }
 
+/** Tailscale 网络里探测到的一台设备。 */
+export interface TailscaleDevice {
+  hostName: string
+  dnsName: string
+  os: string
+  ip: string
+  online: boolean
+  /** 本机用户名能否 ssh 通该设备（= 用户名+密钥就绪，可一键连接）。 */
+  sshReady: boolean
+}
+
+/** tailscale_scan 返回：本机用户名（预填 ssh 目标用）+ 设备列表。 */
+export interface TailscaleScanResult {
+  localUsername: string
+  devices: TailscaleDevice[]
+}
+
 /** 文件浏览器（本地 / 远程共用）的一行目录/文件项。`size` 目录为 0。 */
 export interface FileTreeEntry {
   name: string

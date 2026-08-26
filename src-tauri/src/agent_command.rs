@@ -32,6 +32,11 @@ impl AgentCommand {
         !self.extra_args.is_empty()
     }
 
+    /// 追加的原始参数串（如 `--model grok-4.1`），未做引号处理。
+    pub fn extra_args(&self) -> &str {
+        &self.extra_args
+    }
+
     /// Replace the executable while retaining the arguments. Embedded PTYs
     /// use this to pin self-managed CLIs to their canonical install path.
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
