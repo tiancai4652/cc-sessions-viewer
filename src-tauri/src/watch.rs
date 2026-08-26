@@ -269,6 +269,7 @@ pub fn watch_remote_session(
     let app_handle = app.clone();
     let path_for_cb = path.clone();
     let agent_for_cb = agent.clone();
+    let mut last_mtime = 0u64;
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(2000));
         // 确认还是当前活跃的 watcher
@@ -287,6 +288,14 @@ pub fn watch_remote_session(
         if !should_continue {
             return;
         }
+
+        // 预检 mtime：文件没变就跳过全量读取（只一次轻量 stat 往返），
+        // 会话没在跑时不再每 2 秒重传整个 JSONL。
+        let mtime = src.source_mtime(&path_for_cb);
+        if mtime != 0 && mtime == last_mtime {
+            continue;
+        }
+        last_mtime = mtime;
 
         let msgs = match src.read_session(&path_for_cb) {
             Ok(m) => m,

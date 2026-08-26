@@ -74,6 +74,8 @@ impl SshClient {
         // 首次连接自动记录 host key（accept-new：未知主机才接受，已知的仍严格验证），
         // 否则 BatchMode 下 ssh 无法交互确认、dnsName/IP 首次连接会直接 Host key verification failed。
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+        // 数据通道压缩：会话 JSONL 是大文本，压缩 5-10x，read/list 传输显著提速。
+        cmd.arg("-o").arg("Compression=yes");
         cmd.arg("-o").arg("ConnectTimeout=10");
         cmd.arg("-o").arg(format!("ControlPath={control_path}"));
         cmd.arg("-o").arg("ControlMaster=auto");

@@ -625,6 +625,16 @@ impl SessionSource for HostSource {
         self.read_session_at(path, None)
     }
 
+    /// 远程 mtime（毫秒）。用于 watch 轮询预检：文件未变时跳过全量读取，
+    /// 避免每 2 秒重传整个会话文件。
+    fn source_mtime(&self, path: &str) -> u64 {
+        if self.is_opencode() {
+            // opencode 是数据库，无文件 mtime 可依赖，返回 0（每次都重读，安全）。
+            return 0;
+        }
+        self.stat_file(path).map(|(mt, _)| mt * 1000).unwrap_or(0)
+    }
+
     fn read_session_at(&self, path: &str, _leaf_id: Option<&str>) -> Result<Vec<Msg>, String> {
         if self.is_opencode() { return self.opencode_read_session(path); }
         self.with_temp(path, |path, tmp| {
