@@ -1393,13 +1393,42 @@ async function loadProjects(options: { preserveExistingOrder?: boolean } = {}) {
   try {
     const opts = sessionListOptions()
     // 同时加载本机 + 已配置远程主机的项目，按 hostId 打标签，侧边栏分组显示。
-    const local = await api.listProjects(agent.value, opts, null)
-    const remoteHosts = hosts.value.filter(
-      (h) => h.agents.includes(agent.value) || activeHostId.value === h.id,
-    )
+    const diag = {
+      agent: agent.value,
+      activeHostId: activeHostId.value,
+      hosts: hosts.value.map((h) => ({ id: h.id, name: h.name, agents: h.agents })),
+      remoteHosts: [] as { id: string; reason: string }[],
+      remoteResults: [] as { id?: string; status: string; reason?: string; projectCount?: number }[],
+    }
+    const remoteHosts = hosts.value.filter((h) => {
+      const byAgents = h.agents.includes(agent.value)
+      const byActive = activeHostId.value === h.id
+      if (byAgents || byActive) diag.remoteHosts.push({ id: h.id, reason: byAgents ? 'agents' : 'activeHostId' })
+      return byAgents || byActive
+    })
     const remoteLists = await Promise.allSettled(
       remoteHosts.map((h) => api.listProjects(agent.value, opts, h.id)),
     )
+    remoteLists.forEach((r, i) => {
+      diag.remoteResults.push({
+        id: remoteHosts[i]?.id,
+        status: r.status,
+        reason: r.status === 'rejected' ? String(r.reason) : undefined,
+        projectCount: r.status === 'fulfilled' ? r.value.length : undefined,
+      })
+    })
+    try { await api.writeFile('/tmp/cc-sv-loadprojects-diag.json', JSON.stringify(diag, null, 2)) } catch {}
+    // 远程项目加载失败不再静默吞掉：打 console 告警；当前激活主机的失败直接提示用户。
+    remoteLists.forEach((r, i) => {
+      if (r.status === 'rejected') {
+        const hid = remoteHosts[i]?.id
+        console.warn(`[host ${hid}] listProjects failed:`, r.reason)
+        if (activeHostId.value === hid) {
+          notify(t('toast.loadProjectsFail', { e: String(r.reason) }), true)
+        }
+      }
+    })
+    const local = await api.listProjects(agent.value, opts, null)
     const merged: ProjectInfo[] = [
       ...local.map((p) => ({ ...p, hostId: null })),
       ...remoteLists.flatMap((r, i) =>

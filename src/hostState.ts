@@ -54,6 +54,9 @@ export async function setActiveHost(id: string | null): Promise<string | null> {
     try {
       const result = await api.hostConnect(id)
       activeHost.value = { ...h, agents: result.agents }
+      // host_connect 会把探测到的 agents 写回 hosts.json，这里同步内存里的 hosts，
+      // 否则侧栏分组按 hosts[].agents 过滤会漏掉这台主机。
+      await refreshHosts()
     } catch (e) {
       return String(e)
     }

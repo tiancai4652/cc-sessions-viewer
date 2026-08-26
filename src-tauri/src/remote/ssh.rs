@@ -88,7 +88,14 @@ impl SshClient {
         let output = cmd.output().map_err(|e| format!("SSH 执行失败: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(stderr.trim().to_string());
+            let msg = stderr.trim();
+            // PowerShell 命令常用 2>$null 吞掉 stderr，失败时 stderr 可能为空 → 不能回传空串
+            //（前端会显示成空白的"失败"）。给一个有意义的兜底。
+            return Err(if msg.is_empty() {
+                "远程命令执行失败".to_string()
+            } else {
+                msg.to_string()
+            });
         }
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
@@ -129,7 +136,7 @@ impl SshClient {
         };
         let out = self.run(&cmd)?;
         if out.trim().is_empty() {
-            return Ok(Vec::new());
+            return Err(format!("sqlite3 查询无输出（数据库可能不存在）: {db_path}"));
         }
         serde_json::from_str(&out).map_err(|e| format!("远程 sqlite 结果解析失败: {e}"))
     }

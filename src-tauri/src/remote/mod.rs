@@ -485,9 +485,10 @@ fn agent_root(agent: &str, win: bool) -> &'static str {
 }
 
 /// opencode 远程库路径表达式（按方言）。
+/// opencode 跨平台强制类 XDG 路径：Windows 上也在 `$env:USERPROFILE\.local\share`。
 fn opencode_db_expr(win: bool) -> &'static str {
     if win {
-        "$env:LOCALAPPDATA\\opencode\\opencode.db"
+        "$env:USERPROFILE\\.local\\share\\opencode\\opencode.db"
     } else {
         "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
     }
