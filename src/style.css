@@ -1227,9 +1227,36 @@ body.is-sidebar-resizing {
   padding: 10px 8px 4px;
   user-select: none;
   cursor: pointer;
+  margin: 8px 2px 2px;
+  border-top: 1px solid var(--border);
+  padding: 7px 6px 5px 8px;
+  border-radius: 6px;
 }
 .proj-group-label:hover {
   color: var(--text-dim);
+}
+.proj-group-label.remote {
+  background: var(--surface-2);
+  border-top-color: var(--border-strong);
+}
+.proj-group-label.host-on {
+  background: var(--surface-active);
+}
+.host-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-mute);
+}
+.host-dot.on {
+  background: var(--status-done);
+  box-shadow: 0 0 3px color-mix(in srgb, var(--status-done) 60%, transparent);
+}
+.proj-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .proj-group-chevron {
   flex-shrink: 0;

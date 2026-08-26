@@ -560,7 +560,7 @@ defineExpose({ exitSelect })
 
     <div class="proj-list">
       <template v-for="item in displayEntries" :key="item.key">
-        <div v-if="item.header" class="proj-group-label" @click="toggleHostCollapse(item.headerHost)">
+        <div v-if="item.header" class="proj-group-label" :class="{ remote: item.headerHost != null, 'host-on': item.headerHost != null && activeHostId === item.headerHost }" @click="toggleHostCollapse(item.headerHost)">
           <svg
             class="proj-group-chevron"
             :class="{ collapsed: item.collapsed }"
@@ -568,7 +568,8 @@ defineExpose({ exitSelect })
           >
             <path d="M5.5 3.5L10.5 8 5.5 12.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          {{ item.header }}
+          <span v-if="item.headerHost != null" class="host-dot" :class="{ on: activeHostId === item.headerHost }"></span>
+          <span class="proj-group-name">{{ item.header }}</span>
         </div>
         <template v-else>
         <div
