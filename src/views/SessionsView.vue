@@ -602,6 +602,7 @@ defineExpose({ scrollEl })
 </script>
 
 <template>
+  <div class="sessions-view">
   <div class="list-head list-head-row">
     <div class="grow" @contextmenu.prevent="openContextMenu">
       <h2>{{ shortName(project.displayPath) }}</h2>
@@ -721,6 +722,14 @@ defineExpose({ scrollEl })
           class="list-head-branch-divider"
           aria-hidden="true"
         />
+        <button
+          v-if="project.exists"
+          class="icon-btn"
+          v-tooltip="t('fileExplorer.open')"
+          @click="pa.openFileTab(project.displayPath)"
+        >
+          <IconFolder />
+        </button>
         <!-- 进入批量模式 —— 原本住在 SessionsTopbar 的 .ct-actions 里，
              跟下方 new/refresh/delete 隔一行 topbar 视觉冲突，挪到这里集中显示。 -->
         <button
@@ -1004,5 +1013,6 @@ defineExpose({ scrollEl })
         {{ t('list.footer.all', { total: sessionTotal }) }}
       </span>
     </div>
+  </div>
   </div>
 </template>

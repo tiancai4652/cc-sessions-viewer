@@ -28,6 +28,7 @@ import ChatView from '../views/ChatView.vue'
 import SessionsView from '../views/SessionsView.vue'
 import WelcomeView from '../views/WelcomeView.vue'
 import GitChangesView from '../views/GitChangesView.vue'
+import FileExplorerView from '../views/FileExplorerView.vue'
 
 const props = defineProps<{
   pane: Pane
@@ -244,6 +245,13 @@ const liveChatMeta = computed<SessionMeta>(() => {
           :selected-path="paneViewTab.gitSelectedPath"
           @ref-change="(r: string) => { if (paneViewTab) paneViewTab.gitRef = r }"
           @path-change="(p: string | null) => { if (paneViewTab) paneViewTab.gitSelectedPath = p }"
+        />
+
+        <FileExplorerView
+          v-else-if="paneViewTab?.type === 'file' && paneViewTab.fileRoot"
+          :key="paneViewTab.uiId"
+          :root="paneViewTab.fileRoot"
+          @close="actions.closeActiveViewTab"
         />
 
         <SessionsView

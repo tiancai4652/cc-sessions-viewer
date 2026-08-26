@@ -23,7 +23,7 @@ export interface PaneActions {
   onTuiViewClose: (uiId: number) => void
   onViewRename: (vt: ViewTab) => void
   onViewCloseOthers: (vt: ViewTab) => void
-  onViewCloseProject: (type: 'session' | 'chat' | 'git') => void
+  onViewCloseProject: (type: 'session' | 'chat' | 'git' | 'file') => void
   onCloseOthersAll: (keepUiId: number, keepKind: 'tui' | 'view') => void
   onCloseAll: () => void
   onTuiTabClosed: () => void
@@ -75,6 +75,8 @@ export interface PaneActions {
   splitV: () => void
   /** 打开仓库的工作区变更；传 cwd 时优先查看会话所属仓库。 */
   openGitChanges: (cwd?: string) => void
+  /** 打开文件浏览器 tab（项目 cwd → view tab，与会话/git tab 同级）。 */
+  openFileTab: (root?: string) => void
   loadMore: () => void
   onListScroll: (scrollTop: number) => void
   batchDeleteSessions: () => void

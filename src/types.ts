@@ -26,6 +26,22 @@ export interface RemoteDirEntry {
   isDir: boolean
 }
 
+/** 文件浏览器（本地 / 远程共用）的一行目录/文件项。`size` 目录为 0。 */
+export interface FileTreeEntry {
+  name: string
+  relPath: string
+  isDir: boolean
+  size: number
+  mtimeMs: number
+}
+
+/** 文本文件预览内容。`truncated` 表示超限被截断；`binary` 表示非文本（需占位）。 */
+export interface TextFileContent {
+  content: string
+  truncated: boolean
+  binary: boolean
+}
+
 export interface ProjectInfo {
   dirName: string
   displayPath: string

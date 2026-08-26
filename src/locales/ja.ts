@@ -1026,4 +1026,12 @@ export default {
   'menu.help.docs': 'ドキュメント',
   'menu.help.repo': 'GitHub リポジトリ',
   'menu.help.issue': '問題を報告',
+  'fileExplorer.open': 'ファイルを閲覧',
+  'fileExplorer.goUp': '上のディレクトリへ',
+  'fileExplorer.refresh': '再読み込み',
+  'fileExplorer.loading': '読み込み中…',
+  'fileExplorer.emptyDir': '空のディレクトリ',
+  'fileExplorer.selectHint': '左のリストからファイルを選択してプレビュー',
+  'fileExplorer.binaryPreview': 'バイナリファイルのためプレビュー不可',
+  'fileExplorer.truncatedWarn': 'ファイルが大きすぎるため先頭 1MB のみ表示',
 }

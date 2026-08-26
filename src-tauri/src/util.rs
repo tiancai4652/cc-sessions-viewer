@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::types::{Block, DiffHunk, DiffLine, Msg, ProjectFileEntry};
+use crate::types::{Block, DiffHunk, DiffLine, FileTreeEntry, Msg, ProjectFileEntry};
 
 /// `@` 文件浮层永远跳过的重目录（构建产物 / 依赖 / VCS）。点文件（`.codex` 等）保留 ——
 /// 用户就是要 @ 它们。
@@ -229,6 +229,62 @@ pub fn list_project_files(cwd: &str, query: &str, limit: usize) -> Vec<ProjectFi
     out.truncate(limit);
     let mut out: Vec<ProjectFileEntry> = out.into_iter().map(|(_, entry)| entry).collect();
     fill_directory_children(base, &mut out);
+    out
+}
+
+/// 文件浏览器目录列举（本地）：带 size / mtime，目录在前、文件在后（组内按名字排序）。
+/// 跳过 `SKIP_DIRS` 与 `.DS_Store`；`max_entries` 截断，避免超大目录一次拉爆。
+pub fn list_dir_files(path: &str, max_entries: usize) -> Vec<FileTreeEntry> {
+    let base = Path::new(path);
+    if path.is_empty() || !base.is_dir() || max_entries == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<FileTreeEntry> = Vec::new();
+    let rd = match fs::read_dir(base) {
+        Ok(rd) => rd,
+        Err(_) => return Vec::new(),
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".DS_Store" {
+            continue;
+        }
+        // metadata() 跟随 symlink：目录符号链接按目录处理，与远程 `[ -d ]` 语义一致。
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue, // broken symlink / 无权限
+        };
+        let is_dir = meta.is_dir();
+        if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let size = if is_dir {
+            0
+        } else {
+            meta.len()
+        };
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push(FileTreeEntry {
+            name: name.clone(),
+            rel_path: name,
+            is_dir,
+            size,
+            mtime_ms,
+        });
+        if out.len() >= max_entries {
+            break;
+        }
+    }
+    out.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
     out
 }
 
@@ -837,6 +893,33 @@ mod tests {
     fn list_project_files_invalid_cwd_is_empty() {
         assert!(list_project_files("", "x", 10).is_empty());
         assert!(list_project_files("/no/such/dir/xyz", "x", 10).is_empty());
+    }
+
+    #[test]
+    fn list_dir_files_orders_dirs_first_and_skips_ignored() {
+        let dir = scratch("dirlisting");
+        fs::write(dir.join("README.md"), "hello").unwrap();
+        let out = list_dir_files(dir.to_str().unwrap(), 500);
+        // 目录（.codex/.empty）在前，文件在后；node_modules 被 SKIP_DIRS 跳过。
+        assert!(out[0].is_dir);
+        assert!(out[1].is_dir);
+        assert!(out.iter().all(|e| !e.is_dir || e.name != "node_modules"));
+        let readme = out.iter().find(|e| e.name == "README.md").unwrap();
+        assert_eq!(readme.size, 5);
+        assert!(readme.mtime_ms > 0);
+        assert_eq!(readme.rel_path, "README.md");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_dir_files_respects_max_entries_and_invalid_paths() {
+        let dir = scratch("limit");
+        let out = list_dir_files(dir.to_str().unwrap(), 2);
+        assert!(out.len() <= 2);
+        assert!(list_dir_files("", 10).is_empty());
+        assert!(list_dir_files("/no/such/dir/xyz", 10).is_empty());
+        assert!(list_dir_files(dir.to_str().unwrap(), 0).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn git_scratch(name: &str) -> PathBuf {

@@ -13,7 +13,7 @@ use serde_json::Value;
 use tauri::Manager;
 
 use crate::agents::SessionSource;
-use crate::types::HostConnectResult;
+use crate::types::{FileTreeEntry, HostConnectResult, TextFileContent};
 
 /// 远程主机记录 —— 只需 ssh target（user@host 或别名）。
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -573,6 +573,83 @@ pub fn remote_list_dir(host_id: &str, path: &str) -> Result<Vec<crate::types::Re
     }
     entries.sort_by_key(|e| !e.is_dir);
     Ok(entries)
+}
+
+/// 远程目录列举（带 size / mtime），供文件浏览器用。单次 SSH 往返：`find` 列直接子项，
+/// shell 循环逐项 `stat`（GNU `-c` 与 BSD `-f` 兼容），以 TAB 分隔输出后解析。
+pub fn remote_list_dir_detailed(
+    host_id: &str,
+    path: &str,
+    max_entries: usize,
+) -> Result<Vec<FileTreeEntry>, String> {
+    let conn = connected_client(host_id)?;
+    let pq = shell_quote(path);
+    let script = format!(
+        "find {pq} -maxdepth 1 -mindepth 1 | while IFS= read -r f; do \
+         b=${{f##*/}}; \
+         if [ -d \"$f\" ]; then t=dir; else t=file; fi; \
+         sz=$(stat -c %s \"$f\" 2>/dev/null || stat -f %z \"$f\"); \
+         mt=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); \
+         printf '%s\\t%s\\t%s\\t%s\\n' \"$b\" \"$t\" \"$sz\" \"$mt\"; \
+         done"
+    );
+    let out = conn.run(&script)?;
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let (name, kind, size, mtime) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or("0"),
+            parts.next().unwrap_or("0"),
+        );
+        if name.is_empty() {
+            continue;
+        }
+        entries.push(FileTreeEntry {
+            name: name.to_string(),
+            rel_path: name.to_string(),
+            is_dir: kind == "dir",
+            size: size.parse().unwrap_or(0),
+            mtime_ms: mtime.parse::<u64>().unwrap_or(0) * 1000,
+        });
+        if entries.len() >= max_entries {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    Ok(entries)
+}
+
+/// 远程文本文件读取（SSH `cat`），超 `max_bytes` 用 `head -c` 截断。首 8KB 检出 NUL 判定
+/// 为二进制（不可文本预览）。
+pub fn remote_read_text_file(
+    host_id: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<TextFileContent, String> {
+    let conn = connected_client(host_id)?;
+    let pq = shell_quote(path);
+    let size_cmd = format!("stat -c %s {pq} 2>/dev/null || stat -f %z {pq}");
+    let size = conn
+        .run(&size_cmd)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let body = conn.run(&format!("head -c {max_bytes} {pq}"))?;
+    let binary = body.bytes().take(8192).any(|b| b == 0);
+    Ok(TextFileContent {
+        content: body,
+        truncated: size > max_bytes as u64,
+        binary,
+    })
 }
 
 /// 远程目录下的 JSONL 会话统计（count, last_mtime_ms）。书签目录用。

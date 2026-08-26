@@ -1026,4 +1026,12 @@ export default {
   'menu.help.docs': 'Documentation',
   'menu.help.repo': 'GitHub Repository',
   'menu.help.issue': 'Report an Issue',
+  'fileExplorer.open': 'Browse files',
+  'fileExplorer.goUp': 'Go up',
+  'fileExplorer.refresh': 'Refresh',
+  'fileExplorer.loading': 'Loading…',
+  'fileExplorer.emptyDir': 'Empty directory',
+  'fileExplorer.selectHint': 'Select a file from the left to preview',
+  'fileExplorer.binaryPreview': 'Binary file, cannot preview',
+  'fileExplorer.truncatedWarn': 'File too large, only the first 1MB is shown',
 }

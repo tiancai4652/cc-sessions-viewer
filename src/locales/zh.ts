@@ -1014,4 +1014,12 @@ export default {
   'menu.help.docs': '文档',
   'menu.help.repo': 'GitHub 仓库',
   'menu.help.issue': '报告问题',
+  'fileExplorer.open': '浏览文件',
+  'fileExplorer.goUp': '上级目录',
+  'fileExplorer.refresh': '刷新',
+  'fileExplorer.loading': '加载中…',
+  'fileExplorer.emptyDir': '空目录',
+  'fileExplorer.selectHint': '从左侧选择一个文件查看内容',
+  'fileExplorer.binaryPreview': '二进制文件，无法预览',
+  'fileExplorer.truncatedWarn': '文件过大，仅显示前 1MB',
 }

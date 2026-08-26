@@ -1017,4 +1017,12 @@ export default {
   'menu.help.docs': '文件',
   'menu.help.repo': 'GitHub 存放庫',
   'menu.help.issue': '回報問題',
+  'fileExplorer.open': '瀏覽檔案',
+  'fileExplorer.goUp': '上一層目錄',
+  'fileExplorer.refresh': '重新整理',
+  'fileExplorer.loading': '載入中…',
+  'fileExplorer.emptyDir': '空目錄',
+  'fileExplorer.selectHint': '從左側選擇檔案檢視內容',
+  'fileExplorer.binaryPreview': '二進位檔案，無法預覽',
+  'fileExplorer.truncatedWarn': '檔案過大，僅顯示前 1MB',
 }

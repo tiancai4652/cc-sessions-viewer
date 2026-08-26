@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, defineAsyncComponent } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, reactive, ref, watch, defineAsyncComponent } from 'vue'
 import type { DirectiveBinding } from 'vue'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import type { Agent, Msg, SessionMeta, Block, ChatQuestionRequest, PiTreeNode } from '../types'
@@ -99,6 +99,7 @@ import {
   type ChatHistoryEntry,
 } from '../chatInputHistory'
 import GitBranchControl from '../components/GitBranchControl.vue'
+import { PaneActionsKey } from '../paneActions'
 import ChatRail from '../components/ChatRail.vue'
 
 const props = defineProps<{
@@ -149,6 +150,8 @@ const emit = defineEmits<{
   archive: []
   /** 头部星标：把当前会话收藏 / 取消收藏到「Views」历史。 */
 }>()
+
+const pa = inject(PaneActionsKey)!
 
 // GUI live chat 的全局停止快捷键：监听 ChatView 本身，避免依赖输入框是否实际收到 keydown。
 // 与底部停止按钮共用 interruptChat，非 GUI/read-only 视图不会生效。
@@ -2280,6 +2283,14 @@ function onDocClick(e: MouseEvent) {
           :cwd="cwd || session.cwd"
           :disabled="!!liveSession && liveSession.turnState !== 'idle'"
         />
+        <button
+          v-if="cwd || session.cwd"
+          class="icon-btn"
+          v-tooltip="t('fileExplorer.open')"
+          @click="pa.openFileTab(cwd || session.cwd!)"
+        >
+          <IconFolder />
+        </button>
         <label v-if="agent === 'pi' && piLeafOptions.length > 1" class="pi-branch-picker">
           <span class="pi-branch-picker-label">{{ t('chat.pi.branch') }}</span>
           <select

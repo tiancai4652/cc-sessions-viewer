@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 
 use crate::agent_command::AgentCommand;
 use crate::types::{
-    AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, Msg, PiTreeNode, ProjectInfo, RemoteDirEntry,
-    SearchHit, SessionPage, TrashItem, TrayStats, UsageSummary,
+    AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, FileTreeEntry, Msg, PiTreeNode, ProjectInfo,
+    RemoteDirEntry, SearchHit, SessionPage, TextFileContent, TrashItem, TrayStats, UsageSummary,
 };
 #[allow(unused_imports)]
 use tauri::{Emitter, Manager};
@@ -1895,6 +1895,60 @@ fn remote_list_dir(host: String, path: String) -> Result<Vec<RemoteDirEntry>, St
     remote::remote_list_dir(&host, &path)
 }
 
+/// 文件浏览器目录列举。`host` 为空 → 本地 fs；非空 → 远程 SSH。带 size / mtime，
+/// 目录在前、文件在后，`max_entries` 截断（默认 500）。
+#[tauri::command]
+fn list_dir_files(
+    path: String,
+    max_entries: Option<usize>,
+    host: Option<String>,
+) -> Result<Vec<FileTreeEntry>, String> {
+    let limit = max_entries.unwrap_or(500).clamp(1, 5000);
+    match host.as_deref() {
+        Some(h) if !h.is_empty() => remote::remote_list_dir_detailed(h, &path, limit),
+        _ => Ok(crate::util::list_dir_files(&path, limit)),
+    }
+}
+
+/// 文本文件预览内容读取。`host` 为空 → 本地 fs；非空 → 远程 SSH `cat`。超 `max_bytes`
+/// 截断（默认 1MB），首 8KB 含 NUL 判定为二进制（`binary=true`，前端显示占位）。
+#[tauri::command]
+fn read_text_file(
+    path: String,
+    max_bytes: Option<usize>,
+    host: Option<String>,
+) -> Result<TextFileContent, String> {
+    let max = max_bytes.unwrap_or(1 << 20).clamp(1024, 16 * 1024 * 1024);
+    match host.as_deref() {
+        Some(h) if !h.is_empty() => remote::remote_read_text_file(h, &path, max),
+        _ => {
+            let p = PathBuf::from(&path);
+            if !p.exists() {
+                return Err(format!("File not found: {}", p.to_string_lossy()));
+            }
+            // 流式读取：`fs::read` 会一次性把整个文件载入内存，GB 级文件直接 OOM。
+            // 用 `take(max)` 只拉预览需要的前缀，`total` 用 metadata 判断截断。
+            use std::io::Read;
+            let mut file =
+                fs::File::open(&p).map_err(|e| format!("Failed to read file: {e}"))?;
+            let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut buf = Vec::with_capacity(total.min(max as u64) as usize);
+            file.by_ref()
+                .take(max as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed to read file: {e}"))?;
+            let binary = buf.iter().take(8192).any(|&b| b == 0);
+            let truncated = total > max as u64;
+            let content = String::from_utf8_lossy(&buf).into_owned();
+            Ok(TextFileContent {
+                content,
+                truncated,
+                binary,
+            })
+        }
+    }
+}
+
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -2756,6 +2810,8 @@ pub fn run() {
             remote::host_connect,
             remote::host_disconnect,
             remote_list_dir,
+            list_dir_files,
+            read_text_file,
             watch_session,
             unwatch_session,
             check_watched_session,

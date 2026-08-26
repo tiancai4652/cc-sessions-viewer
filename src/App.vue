@@ -759,6 +759,12 @@ function ctxOpenProjectFolder() {
   if (!p) return
   api.revealInFinder(p.displayPath).catch((e) => notify(`${e}`, true))
 }
+function ctxOpenProjectFiles() {
+  const p = ctxMenu.value?.project
+  closeCtxMenu()
+  if (!p) return
+  openFileTab(p.displayPath)
+}
 function ctxDeleteProject() {
   const p = ctxMenu.value?.project
   closeCtxMenu()
@@ -1884,6 +1890,27 @@ async function refreshSessions() {
   }
 }
 
+// 打开文件浏览器 tab（项目 cwd → view tab，与会话/git tab 同级）。同项目已有文件 tab 则复用。
+function openFileTab(root?: string) {
+  const fileRoot = root || activeProject.value?.displayPath
+  if (!fileRoot) return
+  const key = activeDir.value ?? ''
+  const existing = findViewTab(
+    (t) => t.type === 'file' && t.agent === agent.value && t.projectKey === key,
+  )
+  if (existing) {
+    setActiveViewTab(existing.uiId)
+    return
+  }
+  createViewTab({
+    type: 'file',
+    agent: agent.value,
+    projectKey: key,
+    title: t('fileExplorer.open'),
+    fileRoot,
+  })
+}
+
 // 打开统计概览：和回收站 / 会话视图互斥；再点一次同一按钮收起。
 // 数据加载自身在 StatsView 里完成，App 这一层只切顶层状态。
 function openStats() {
@@ -2664,7 +2691,7 @@ function onViewCloseOthers(vt: ViewTab) {
   }
 }
 
-function onViewCloseProject(type: 'session' | 'chat' | 'git') {
+function onViewCloseProject(type: 'session' | 'chat' | 'git' | 'file') {
   const targets = viewTabs.value.filter(t => t.type === type && t.agent === agent.value && t.projectKey === (activeDir.value ?? ''))
   for (const t of [...targets]) {
     if (t.type === 'chat') closeLiveChat(t.uiId)
@@ -4431,6 +4458,7 @@ provide<PaneActions>(PaneActionsKey, {
   splitH: () => splitFocusedPane('row'),
   splitV: () => splitFocusedPane('col'),
   openGitChanges: openGitChangesTab,
+  openFileTab,
   loadMore,
   onListScroll,
   batchDeleteSessions,
@@ -4557,8 +4585,9 @@ provide<PaneActions>(PaneActionsKey, {
 
     <!-- 主区 -->
     <main class="main">
-      <!-- 全局全区视图（统计 / 回收站 / 导出历史 / 计费）—— 接管整个主区，盖住分屏格子。
-           它们是 app 级页面（由侧栏顶栏触发），不属于任何 pane。退出后分屏布局原样恢复。 -->
+      <!-- 全局全区视图（统计 / 回收站 / 导出历史 / 计费）—— 接管整个主区，
+            盖住分屏格子。它们是 app 级页面（由侧栏顶栏触发），不属于任何 pane。
+            退出后分屏布局原样恢复。 -->
       <div
         v-if="showStats || showTrash || showExportHistory || showPricing"
         class="view-layer global-view-layer"
@@ -4695,6 +4724,7 @@ provide<PaneActions>(PaneActionsKey, {
       :is-git-repo="ctxMenu.isGitRepo"
       @toggle-state="ctxToggleState"
       @open-folder="ctxOpenProjectFolder"
+      @open-files="ctxOpenProjectFiles"
       @refresh="ctxRefresh"
       @delete="ctxDeleteProject"
       @remove-bookmark="ctxRemoveBookmark"

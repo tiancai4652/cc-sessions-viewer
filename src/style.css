@@ -1706,6 +1706,13 @@ body.is-project-reordering * {
 }
 
 /* ---------- List header ---------- */
+/* 会话列表页根：文件浏览作为项目 view tab 与会话 tab 同级，列表页本身维持单列。 */
+.sessions-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
 .list-head {
   padding: 8px 24px 14px;
   border-bottom: 1px solid var(--border);

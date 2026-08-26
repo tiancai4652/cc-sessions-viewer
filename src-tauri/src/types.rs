@@ -25,6 +25,28 @@ pub struct RemoteDirEntry {
     pub is_dir: bool,
 }
 
+/// 文件浏览器（本地 / 远程共用）的一行目录/文件项。`rel_path` 相对起始目录（`/` 分隔，
+/// 一层内即文件名）；`size` 目录为 0；`mtime_ms` 为 Unix 毫秒时间戳。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTreeEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime_ms: u64,
+}
+
+/// 文本文件预览内容。`truncated` 表示超 `max_bytes` 被截断；`binary` 表示首 8KB 检出
+/// NUL 字节（不可作为文本预览，前端显示占位）。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TextFileContent {
+    pub content: String,
+    pub truncated: bool,
+    pub binary: bool,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SlashCommand {

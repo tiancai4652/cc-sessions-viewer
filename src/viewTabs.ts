@@ -23,7 +23,7 @@ let nextViewTabId = 1
 
 export interface ViewTab {
   uiId: number
-  type: 'session' | 'chat' | 'git'
+  type: 'session' | 'chat' | 'git' | 'file'
   agent: Agent
   projectKey: string
   /** 所属分屏格子 id（见 panes.ts）。 */
@@ -56,6 +56,8 @@ export interface ViewTab {
   gitCwd: string | null
   gitRef: string | null
   gitSelectedPath: string | null
+  // file tab：文件浏览器根目录（绝对路径，本地或远程）
+  fileRoot: string | null
 }
 
 export const viewTabs = ref<ViewTab[]>([])
@@ -112,6 +114,7 @@ export function createViewTab(partial: Partial<ViewTab> & Pick<ViewTab, 'type' |
     gitCwd: null,
     gitRef: null,
     gitSelectedPath: null,
+    fileRoot: null,
     ...partial,
     // paneId 放在 spread 之后并带兜底：恢复旧数据（无 paneId）或 partial 显式传了 undefined 时，
     // 仍回落到本项目聚焦格子，而不是被 undefined 覆盖。
@@ -260,7 +263,7 @@ export function migrateViewTabsProjectKey(oldKey: string, newKey: string) {
 const SAVED_VIEW_TABS_KEY = 'savedViewTabs:v1'
 
 export interface SavedViewTab {
-  type: 'session' | 'chat' | 'git'
+  type: 'session' | 'chat' | 'git' | 'file'
   agent: Agent
   projectKey: string
   /** 上次退出时所属分屏格子 id；恢复时回落到本项目聚焦格子（见 activateViewTabInPane）。 */
@@ -275,6 +278,7 @@ export interface SavedViewTab {
   gitCwd?: string | null
   gitRef?: string | null
   gitSelectedPath?: string | null
+  fileRoot?: string | null
   isActive?: boolean
 }
 
@@ -288,7 +292,7 @@ export function persistViewTabs() {
     if (pane.activeViewTabId != null) activePaneTabIds.add(pane.activeViewTabId)
   }
   const items: SavedViewTab[] = viewTabs.value
-    .filter(t => (t.type === 'session' && t.session) || t.type === 'chat' || t.type === 'git')
+    .filter(t => (t.type === 'session' && t.session) || t.type === 'chat' || t.type === 'git' || t.type === 'file')
     .map(t => ({
       type: t.type,
       agent: t.agent,
@@ -304,6 +308,7 @@ export function persistViewTabs() {
       gitCwd: t.gitCwd,
       gitRef: t.gitRef,
       gitSelectedPath: t.gitSelectedPath,
+      fileRoot: t.fileRoot,
       isActive: activePaneTabIds.has(t.uiId),
     }))
   try {
@@ -328,7 +333,7 @@ export function loadSavedViewTabs(): { tabs: SavedViewTab[]; activeIdx: number |
     if (!data || !Array.isArray(data.tabs)) return { tabs: [], activeIdx: null }
     const valid = data.tabs.flatMap((t: any): SavedViewTab[] => {
       const agent = normalizeStoredAgent(t?.agent)
-      return agent && ((t.type === 'session' && t.session) || t.type === 'chat' || (t.type === 'git' && t.gitCwd))
+      return agent && ((t.type === 'session' && t.session) || t.type === 'chat' || (t.type === 'git' && t.gitCwd) || (t.type === 'file' && t.fileRoot))
         ? [{ ...t, agent } as SavedViewTab]
         : []
     })
@@ -336,7 +341,7 @@ export function loadSavedViewTabs(): { tabs: SavedViewTab[]; activeIdx: number |
     const deduped: SavedViewTab[] = []
     for (let i = valid.length - 1; i >= 0; i--) {
       const t = valid[i]
-      const key = `${t.type}:${t.agent}:${t.type === 'git' ? `${t.gitCwd}:${t.title}` : (t.sessionId ?? t.session?.path ?? '')}`
+      const key = `${t.type}:${t.agent}:${t.type === 'git' ? `${t.gitCwd}:${t.title}` : t.type === 'file' ? (t.fileRoot ?? '') : (t.sessionId ?? t.session?.path ?? '')}`
       if (seen.has(key)) continue
       seen.add(key)
       deduped.unshift(t)

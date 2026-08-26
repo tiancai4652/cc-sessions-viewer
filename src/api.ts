@@ -30,6 +30,8 @@ import type {
   Host,
   HostConnectResult,
   RemoteDirEntry,
+  FileTreeEntry,
+  TextFileContent,
 } from './types'
 import { activeHostId } from './hostState'
 
@@ -90,6 +92,14 @@ export const removeBookmark = (agent: Agent, path: string) =>
 /** 列出远程目录内容（服务器文件夹浏览器用）。 */
 export const remoteListDir = (path: string) =>
   invoke<RemoteDirEntry[]>('remote_list_dir', { host: activeHostId.value, path })
+
+/** 文件浏览器目录列举（本地 fs / 远程 SSH 按 activeHostId 自动分发），带 size / mtime。 */
+export const listDirFiles = (path: string, maxEntries = 500) =>
+  invoke<FileTreeEntry[]>('list_dir_files', { path, maxEntries, host: activeHostId.value })
+
+/** 文本文件预览读取（本地 fs / 远程 SSH `cat` 自动分发），超 maxBytes 截断。 */
+export const readTextFile = (path: string, maxBytes?: number) =>
+  invoke<TextFileContent>('read_text_file', { path, maxBytes, host: activeHostId.value })
 
 /** 在 `projectPath` 下新建 git worktree（同名新分支），落到
  *  `<projectPath>/.claude/worktrees/<name>`。返回新 worktree 的绝对路径。 */
