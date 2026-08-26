@@ -214,7 +214,15 @@ pub fn host_remove(app: tauri::AppHandle, host_id: String) -> Result<Vec<Host>, 
 /// 连接到远程主机：ssh → ping → 返回版本信息。
 /// 无需备 helper 二进制，纯 shell 命令即可工作。
 #[tauri::command]
-pub fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnectResult, String> {
+pub async fn host_connect(app: tauri::AppHandle, host_id: String) -> Result<HostConnectResult, String> {
+    // 连接要在主线程外跑：ssh 连接 + 探测 7 个 agent 是多次网络往返，
+    // 同步执行会卡死 UI。丢到后台线程。
+    tauri::async_runtime::spawn_blocking(move || host_connect_sync(app, host_id))
+        .await
+        .map_err(|e| format!("连接线程失败: {e}"))?
+}
+
+fn host_connect_sync(app: tauri::AppHandle, host_id: String) -> Result<HostConnectResult, String> {
     let hosts = load_hosts(&app)?;
     let host = hosts
         .iter()
