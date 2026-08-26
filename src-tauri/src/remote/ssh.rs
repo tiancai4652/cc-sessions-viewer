@@ -12,7 +12,7 @@
 
 use std::process::{Command, Stdio};
 
-use super::posix_quote as shell_quote;
+use super::{posix_quote as shell_quote, powershell_quote};
 
 /// 远端 shell 方言。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,6 +72,9 @@ impl SshClient {
     ) -> Result<String, String> {
         let mut cmd = Command::new("ssh");
         cmd.arg("-o").arg("BatchMode=yes");
+        // 首次连接自动记录 host key（accept-new：未知主机才接受，已知的仍严格验证），
+        // 否则 BatchMode 下 ssh 无法交互确认、dnsName/IP 首次连接会直接 Host key verification failed。
+        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
         cmd.arg("-o").arg("ConnectTimeout=10");
         cmd.arg("-o").arg(format!("ControlPath={control_path}"));
         cmd.arg("-o").arg("ControlMaster=auto");
@@ -116,11 +119,13 @@ impl SshClient {
 
     /// 在远程执行 `sqlite3 -json` 查询，返回解析后的行数组（每行一个对象）。
     /// `db_path` 为远程表达式（POSIX：`$HOME/...`；Windows：`$env:LOCALAPPDATA\...`），
-    /// `sql` 需为已按当前方言单引号包裹的 SQL 字面量。
+    /// `sql` 为裸 SQL（不含引号包裹）。SQL 在此按当前方言整体加引号：
+    ///   单引号包住整个 SQL，SQL 内部的 `'` 字面量（sql_str 产物）会正确还原，
+    ///   同时避免裸 SQL 在 sh 里被 `*`/空格拆分、在 PowerShell 里被 `&`/逗号拆参数。
     pub fn sqlite(&self, db_path: &str, sql: &str) -> Result<Vec<serde_json::Value>, String> {
         let cmd = match self.dialect {
-            Dialect::Posix => format!("sqlite3 -json {db_path} {sql} 2>/dev/null"),
-            Dialect::Windows => format!("& sqlite3 -json \"{db_path}\" {sql} 2>$null"),
+            Dialect::Posix => format!("sqlite3 -json {db_path} {} 2>/dev/null", shell_quote(sql)),
+            Dialect::Windows => format!("& sqlite3 -json \"{db_path}\" {} 2>$null", powershell_quote(sql)),
         };
         let out = self.run(&cmd)?;
         if out.trim().is_empty() {
@@ -132,8 +137,8 @@ impl SshClient {
     /// 在远程执行一条 sqlite3 写命令（如 UPDATE / DELETE）。
     pub fn sqlite_exec(&self, db_path: &str, sql: &str) -> Result<(), String> {
         let cmd = match self.dialect {
-            Dialect::Posix => format!("sqlite3 {db_path} {sql} 2>/dev/null"),
-            Dialect::Windows => format!("& sqlite3 \"{db_path}\" {sql} 2>$null"),
+            Dialect::Posix => format!("sqlite3 {db_path} {} 2>/dev/null", shell_quote(sql)),
+            Dialect::Windows => format!("& sqlite3 \"{db_path}\" {} 2>$null", powershell_quote(sql)),
         };
         self.run_ok(&cmd)
     }

@@ -46,11 +46,12 @@ async function addFromTailscale(d: TailscaleDevice) {
   error.value = ''
   okMsg.value = ''
   const name = d.hostName || d.dnsName
+  const user = d.probedUsername || tsUsername.value
   const host: Host = {
     id: `${name.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${Date.now()}`,
     name,
     group: 'Tailscale',
-    sshTarget: tsUsername.value ? `${tsUsername.value}@${d.dnsName || d.ip}` : (d.dnsName || d.ip),
+    sshTarget: user ? `${user}@${d.dnsName || d.ip}` : (d.dnsName || d.ip),
     port: null,
     agents: [],
     lastSeen: 0,

@@ -35,6 +35,8 @@ export interface TailscaleDevice {
   online: boolean
   /** 本机用户名能否 ssh 通该设备（= 用户名+密钥就绪，可一键连接）。 */
   sshReady: boolean
+  /** 实际探测成功的用户名（空 = 未就绪）。用于预填 ssh 目标。 */
+  probedUsername: string
 }
 
 /** tailscale_scan 返回：本机用户名（预填 ssh 目标用）+ 设备列表。 */

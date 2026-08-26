@@ -297,9 +297,17 @@ fn host_disconnect_inner(host_id: &str) {
 }
 
 /// 探测 Tailscale 网络里的设备（排除本机），用于一键添加远程主机。
+/// 异步执行：内部要跑 tailscale CLI + 逐设备 ssh 探测（每设备最多几秒），
+/// 若在主线程会卡死 UI，所以丢到后台线程。
 /// 返回空 devices = 本机没跑 Tailscale 或 CLI 不可用。
 #[tauri::command]
-pub fn tailscale_scan() -> Result<crate::types::TailscaleScanResult, String> {
+pub async fn tailscale_scan() -> Result<crate::types::TailscaleScanResult, String> {
+    tauri::async_runtime::spawn_blocking(tailscale_scan_sync)
+        .await
+        .map_err(|e| format!("扫描线程失败: {e}"))?
+}
+
+fn tailscale_scan_sync() -> Result<crate::types::TailscaleScanResult, String> {
     let local_username = get_local_username();
     let Some(bin) = tailscale_bin() else {
         return Ok(crate::types::TailscaleScanResult {
@@ -351,9 +359,22 @@ pub fn tailscale_scan() -> Result<crate::types::TailscaleScanResult, String> {
                 .unwrap_or("")
                 .to_string();
             let online = p.get("Online").and_then(Value::as_bool).unwrap_or(false);
-            // 自动验证：在线设备用本机用户名试一次 ssh，通了说明「用户名+密钥」已就绪，
-            // 可一键添加连接；没通则提示用户去配置（这是唯一无法凭空拿到的一步）。
-            let ssh_ready = online && !local_username.is_empty() && probe_ssh(&local_username, &ip);
+            // 自动验证：在线设备依次试「本机用户名」→（Windows 再试常见管理员名），
+            // 通了说明「用户名+密钥」已就绪，可一键添加连接；记下实际成功的用户名用于预填。
+            let mut probed_username = String::new();
+            if online {
+                if !local_username.is_empty() && probe_ssh(&local_username, &ip) {
+                    probed_username = local_username.clone();
+                } else if os.eq_ignore_ascii_case("windows") {
+                    for alt in ["administrator", "Administrator", "admin"] {
+                        if probe_ssh(alt, &ip) {
+                            probed_username = alt.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+            let ssh_ready = !probed_username.is_empty();
             devices.push(crate::types::TailscaleDevice {
                 host_name,
                 dns_name,
@@ -361,6 +382,7 @@ pub fn tailscale_scan() -> Result<crate::types::TailscaleScanResult, String> {
                 ip,
                 online,
                 ssh_ready,
+                probed_username,
             });
         }
     }
@@ -377,6 +399,8 @@ fn probe_ssh(username: &str, host: &str) -> bool {
     let status = std::process::Command::new("ssh")
         .arg("-o")
         .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
         .arg("-o")
         .arg("ConnectTimeout=3")
         .arg(format!("{username}@{host}"))
@@ -824,7 +848,7 @@ pub fn remote_list_dir_detailed(
         format!(
             "Get-ChildItem -LiteralPath {} -Force | % {{ \
              $t = if ($_.PSIsContainer) {{ 'dir' }} else {{ 'file' }}; \
-             \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $_.Name, $t, $_.Length, [int64]$_.LastWriteTime.ToUnixTimeSeconds() }}",
+             \"{{0}}`t{{1}}`t{{2}}`t{{3}}\" -f $_.Name, $t, $_.Length, [int64]($_.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds }}",
             powershell_quote(path)
         )
     } else {
@@ -915,7 +939,7 @@ pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), Strin
         conn.run(&format!(
             "$f = Get-ChildItem -LiteralPath {} -Recurse -File -Filter '*.jsonl'; \
              $cnt = @($f).Count; $last = 0; \
-             foreach ($i in $f) {{ $t = [int64]$i.LastWriteTime.ToUnixTimeSeconds(); if ($t -gt $last) {{ $last = $t }} }}; \
+             foreach ($i in $f) {{ $t = [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds; if ($t -gt $last) {{ $last = $t }} }}; \
              \"$cnt`t$last\"",
             powershell_quote(path)
         ))?
@@ -1053,7 +1077,7 @@ pub fn host_dialect(host_id: &str) -> Result<ssh::Dialect, String> {
 fn remote_stat(conn: &ssh::SshClient, path: &str) -> (u64, u64) {
     let out = if is_win(&conn) {
         conn.run(&format!(
-            "$i=Get-Item -LiteralPath {}; \"{{0}}`t{{1}}\" -f [int64]$i.LastWriteTime.ToUnixTimeSeconds(), $i.Length",
+            "$i=Get-Item -LiteralPath {}; \"{{0}}`t{{1}}\" -f [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds, $i.Length",
             powershell_quote(path)
         ))
     } else {

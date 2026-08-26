@@ -706,6 +706,8 @@ pub struct TailscaleDevice {
     pub online: bool,
     /// 是否已用「本机用户名」成功 ssh 探测（= 该用户名+密钥就绪，可一键连接）。
     pub ssh_ready: bool,
+    /// 实际探测成功的用户名（空 = 未就绪）。用于预填 ssh 目标。
+    pub probed_username: String,
 }
 
 /// tailscale_scan 的返回：本机用户名（用于预填 ssh 目标）+ 设备列表。
