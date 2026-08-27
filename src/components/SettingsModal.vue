@@ -485,6 +485,9 @@ const themeOptions: ThemeOpt[] = [
   { v: 'system', key: 'settings.theme.system' },
   { v: 'codex', key: 'settings.theme.codex' },
   { v: 'dracula', key: 'settings.theme.dracula' },
+  { v: 'nord', key: 'settings.theme.nord' },
+  { v: 'catppuccin', key: 'settings.theme.catppuccin' },
+  { v: 'gruvbox', key: 'settings.theme.gruvbox' },
 ]
 
 function onFontSlider(e: Event) {
@@ -684,7 +687,7 @@ async function refreshTurnHooks() {
 </script>
 
 <template>
-  <div class="app-overlay">
+  <div class="app-overlay" @keydown.esc="emit('close')">
     <div class="modal settings-modal">
       <!-- 左侧导航：分组标题 + 图标项，激活项高亮（参考 Claude 客户端设置面板） -->
       <nav class="set-nav">

@@ -40,6 +40,8 @@ const props = defineProps<{
   sessionTotal: number
   loadingList: boolean
   loadingMore: boolean
+  /** 会话列表最近一次加载失败（为空时显示错误态 + 重试）。 */
+  sessionListError: boolean
   /** 聚焦格子若打开的是回收站会话则非空（决定只读/恢复）。 */
   openTrashItem: TrashItem | null
   hasGit: boolean
@@ -264,6 +266,7 @@ const liveChatMeta = computed<SessionMeta>(() => {
           :session-total="sessionTotal"
           :loading="loadingList"
           :loading-more="loadingMore"
+          :load-error="sessionListError"
           :show-exit-pane="paneCount > 1"
           @open="actions.openChat"
           @rename="actions.openRename"

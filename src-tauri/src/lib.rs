@@ -2134,7 +2134,8 @@ fn reveal_in_finder(path: String) -> Result<(), String> {
 /// 当成本地文件或其它协议处理。
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
         return Err("Only http(s) URLs are supported".to_string());
     }
     #[cfg(target_os = "macos")]

@@ -12,7 +12,7 @@
 // 主题：跟 settings.ts 里 `theme` 联动。light → 'default'，dark → 'dark'。
 // 切换主题时需要重渲染所有 .md-mermaid（mermaid 不支持运行时改主题，要拿 source 重画）。
 
-import { theme } from './settings'
+import { isDarkTheme, theme } from './settings'
 
 let mermaidPromise: Promise<typeof import('mermaid').default> | null = null
 let currentTheme: 'light' | 'dark' | null = null
@@ -24,10 +24,10 @@ const renderedSvgCache = new Map<string, Promise<string>>()
 let renderQueue = Promise.resolve()
 
 function effectiveTheme(): 'light' | 'dark' {
-  if (theme.value === 'dark') return 'dark'
   if (theme.value === 'light') return 'light'
-  // system → 看 prefers-color-scheme
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  // dark / dracula / nord / catppuccin / gruvbox / codex 一律按深色渲染；
+  // system 看 prefers-color-scheme。
+  return isDarkTheme(theme.value) ? 'dark' : 'light'
 }
 
 async function loadMermaid(themeNow: 'light' | 'dark') {

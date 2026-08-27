@@ -36,6 +36,7 @@ import {
   IconExitPane,
   IconChat,
   IconGitBranch,
+  IconInfo,
 } from '../components/icons'
 import CreationSortIcon from '../components/CreationSortIcon.vue'
 import NewMenu from '../components/NewMenu.vue'
@@ -53,6 +54,8 @@ const props = defineProps<{
   sessionTotal: number
   loading: boolean
   loadingMore: boolean
+  /** 最近一次加载失败（列表为空）—— 显示内联错误态 + 重试，而不是误导性的空列表。 */
+  loadError?: boolean
   /** 多格分屏时才显示「退出分屏」按钮；单格无分屏可退。 */
   showExitPane?: boolean
 }>()
@@ -360,9 +363,12 @@ function toggleCreationSort() {
   sessionSort.value =
     sessionSort.value === 'createdRecent' ? 'createdOldest' : 'createdRecent'
 }
-const headSelectedCount = computed(
-  () => props.sessions.filter((s) => selectedSessions.value.has(s.path)).length,
-)
+const headSelectedCount = computed(() => {
+  // 有筛选（搜索/排序）时可见列表=筛选结果，全选/取消只作用于可见项，
+  // 计数与全选行为对齐，避免「勾了 N 个、显示却对不上」的困惑。
+  const base = sessionsFilterActive.value ? visibleSessions.value : props.sessions
+  return base.filter((s) => selectedSessions.value.has(s.path)).length
+})
 const headAllSelected = computed(
   () =>
     visibleSessions.value.length > 0 &&
@@ -790,6 +796,14 @@ defineExpose({ scrollEl })
     </div>
   </div>
   <div v-if="loading" class="loading">{{ t('common.loading') }}</div>
+  <div v-else-if="loadError" class="empty" @contextmenu.prevent="openContextMenu">
+    <div class="big"><IconInfo /></div>
+    <div>{{ t('list.loadError') }}</div>
+    <button class="btn" :disabled="loading" @click="emit('refresh')">
+      <IconRefresh />
+      {{ t('list.retry') }}
+    </button>
+  </div>
   <div v-else-if="!sessions.length" class="empty" @contextmenu.prevent="openContextMenu">
     <div class="big"><IconInbox /></div>
     <div>{{ t('list.empty') }}</div>

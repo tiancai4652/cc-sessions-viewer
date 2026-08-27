@@ -156,7 +156,7 @@ function connectAndUse(h: Host) {
 
 <template>
   <Transition name="fade">
-    <div v-if="show" class="app-overlay" @click.self="emit('close')">
+    <div v-if="show" class="app-overlay" @click.self="emit('close')" @keydown.esc="emit('close')">
       <div class="modal host-modal">
         <h3>{{ t('host.manage') }}</h3>
 

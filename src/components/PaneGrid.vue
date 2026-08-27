@@ -23,6 +23,7 @@ const props = defineProps<{
   sessionTotal: number
   loadingList: boolean
   loadingMore: boolean
+  sessionListError: boolean
   openTrashItem: TrashItem | null
   hasGit: boolean
 }>()
@@ -36,6 +37,7 @@ const leafProps = computed(() => ({
   sessionTotal: props.sessionTotal,
   loadingList: props.loadingList,
   loadingMore: props.loadingMore,
+  sessionListError: props.sessionListError,
   openTrashItem: props.openTrashItem,
   hasGit: props.hasGit,
 }))

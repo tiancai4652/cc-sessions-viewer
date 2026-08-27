@@ -360,6 +360,8 @@ const sessionTotal = ref(0)
 const loadingMore = ref(false)
 const trash = shallowRef<TrashItem[]>([])
 const loadingList = ref(false)
+/** 会话列表最近一次加载是否失败（驱动 SessionsView 内联错误态 + 重试）。 */
+const sessionListError = ref(false)
 
 const PAGE_SIZE = 40
 
@@ -1013,7 +1015,10 @@ function deleteProject(p: ProjectInfo) {
         }
         // 始终尝试移除书签：书签可能已被 loadProjects 合并进真实项目，
         // counterpart 在当前列表里找不到。removeBookmark 是幂等的，不存在也不会报错。
-        await api.removeBookmark(agent.value, p.displayPath)
+        // 这里是删除后的清理步骤，失败不该把"删除成功"误报成失败。
+        try {
+          await api.removeBookmark(agent.value, p.displayPath)
+        } catch {}
         fly({
           from: srcRect,
           to: document.querySelector<HTMLElement>('.topbar-trash-btn'),
@@ -1107,6 +1112,8 @@ interface ConfirmState {
   onOk: () => void
   altText?: string
   onAlt?: () => void
+  /** 非空时要求输入该确认词才能点确认 —— 不可撤销操作防误触。 */
+  confirmPhrase?: string
 }
 const confirm = ref<ConfirmState>({
   show: false,
@@ -1116,7 +1123,9 @@ const confirm = ref<ConfirmState>({
   danger: false,
   onOk: () => {},
 })
+let confirmBusy = false
 function ask(opts: Partial<ConfirmState> & { onOk: () => void }) {
+  confirmBusy = false
   confirm.value = {
     show: true,
     title: opts.title ?? t('common.confirm'),
@@ -1126,18 +1135,26 @@ function ask(opts: Partial<ConfirmState> & { onOk: () => void }) {
     onOk: opts.onOk,
     altText: opts.altText,
     onAlt: opts.onAlt,
+    confirmPhrase: opts.confirmPhrase,
   }
 }
 function runConfirm() {
+  if (confirmBusy) return
+  confirmBusy = true
   const fn = confirm.value.onOk
   confirm.value.show = false
   fn()
+  // 弹窗关闭后 300ms 内的重复点击（双击确认）直接吞掉，避免破坏性操作执行两次。
+  window.setTimeout(() => (confirmBusy = false), 300)
 }
 
 function runAlt() {
+  if (confirmBusy) return
+  confirmBusy = true
   const fn = confirm.value.onAlt
   confirm.value.show = false
   fn?.()
+  window.setTimeout(() => (confirmBusy = false), 300)
 }
 
 // ---------- 重命名会话 ----------
@@ -1316,13 +1333,18 @@ async function confirmRename() {
 // ---------- toast ----------
 const toast = ref({ show: false, msg: '', error: false })
 let toastTimer: number | undefined
+/** 当前 toast 的过期时间戳（用于重复错误不重置计时）。 */
+let toastExpiresAt = 0
 function notify(msg: string, error = false) {
+  const sameErrorShowing = toast.value.show && toast.value.error && toast.value.msg === msg
+  // 同一错误重复触发（后台轮询）时沿用原过期时间，避免把错误钉在屏幕上数小时。
+  const remaining = toastExpiresAt > Date.now() ? toastExpiresAt - Date.now() : 0
   toast.value = { show: true, msg, error }
   clearTimeout(toastTimer)
-  // 错误 toast 不自动消失（可复制/手动关闭），便于排查；普通提示 2.6s 后消失。
-  if (!error) {
-    toastTimer = window.setTimeout(() => (toast.value.show = false), 2600)
-  }
+  // 普通提示 2.6s 消失；错误 toast 停留更久（8s，可复制/手动关闭）便于排查。
+  const delay = error ? (sameErrorShowing ? remaining : 8000) : 2600
+  toastExpiresAt = Date.now() + delay
+  toastTimer = window.setTimeout(() => (toast.value.show = false), delay)
 }
 function dismissToast() {
   clearTimeout(toastTimer)
@@ -1400,34 +1422,19 @@ function applyProjects(next: ProjectInfo[], preserveExistingOrder = false) {
 }
 
 async function loadProjects(options: { preserveExistingOrder?: boolean } = {}) {
+  const loadAgent = agent.value
+  const loadHost = activeHostId.value
   try {
     const opts = sessionListOptions()
     // 同时加载本机 + 已配置远程主机的项目，按 hostId 打标签，侧边栏分组显示。
-    const diag = {
-      agent: agent.value,
-      activeHostId: activeHostId.value,
-      hosts: hosts.value.map((h) => ({ id: h.id, name: h.name, agents: h.agents })),
-      remoteHosts: [] as { id: string; reason: string }[],
-      remoteResults: [] as { id?: string; status: string; reason?: string; projectCount?: number }[],
-    }
     const remoteHosts = hosts.value.filter((h) => {
       const byAgents = h.agents.includes(agent.value)
       const byActive = activeHostId.value === h.id
-      if (byAgents || byActive) diag.remoteHosts.push({ id: h.id, reason: byAgents ? 'agents' : 'activeHostId' })
       return byAgents || byActive
     })
     const remoteLists = await Promise.allSettled(
       remoteHosts.map((h) => api.listProjects(agent.value, opts, h.id)),
     )
-    remoteLists.forEach((r, i) => {
-      diag.remoteResults.push({
-        id: remoteHosts[i]?.id,
-        status: r.status,
-        reason: r.status === 'rejected' ? String(r.reason) : undefined,
-        projectCount: r.status === 'fulfilled' ? r.value.length : undefined,
-      })
-    })
-    try { await api.writeFile('/tmp/cc-sv-loadprojects-diag.json', JSON.stringify(diag, null, 2)) } catch {}
     // 远程项目加载失败不再静默吞掉：打 console 告警；当前激活主机的失败直接提示用户。
     remoteLists.forEach((r, i) => {
       if (r.status === 'rejected') {
@@ -1447,6 +1454,8 @@ async function loadProjects(options: { preserveExistingOrder?: boolean } = {}) {
           : [],
       ),
     ]
+    // load 期间用户可能切了 agent / host —— 过期结果不得覆盖当前项目列表。
+    if (agent.value !== loadAgent || activeHostId.value !== loadHost) return
     applyProjects(merged, options.preserveExistingOrder)
   } catch (e) {
     notify(t('toast.loadProjectsFail', { e: String(e) }), true)
@@ -1793,15 +1802,23 @@ async function selectProject(dir: string, opts: { activateTerminal?: boolean } =
   savedListScroll = 0
   resetSessionsToolbar()
   loadingList.value = true
+  sessionListError.value = false
+  const loadAgent = agent.value
   try {
-    const page = await api.listSessions(agent.value, dir, 0, PAGE_SIZE, sessionListOptions())
+    const page = await api.listSessions(loadAgent, dir, 0, PAGE_SIZE, sessionListOptions())
+    // await 期间用户可能已切走项目 / agent —— 过期结果不得覆盖当前视图。
+    if (agent.value !== loadAgent || activeDir.value !== dir) return
     sessions.value = page.sessions
     sessionTotal.value = page.total
+    sessionListError.value = false
   } catch (e) {
+    if (agent.value !== loadAgent || activeDir.value !== dir) return
     notify(t('toast.loadSessionsFail', { e: String(e) }), true)
     sessions.value = []
+    sessionListError.value = true
   } finally {
-    loadingList.value = false
+    // 若用户已切走（本请求过期），loading 状态交给新请求的 finally 复位。
+    if (agent.value === loadAgent && activeDir.value === dir) loadingList.value = false
   }
   // 上次停在 TUI（wasTui）→ 无条件恢复那一个终端/会话 tab 的激活态（不止 sidebar 显式点击，
   // 切 agent 走的 selectProject 也要），与 view tab 恢复对称，修复「终端/会话 tab 切换后掉回 List」。
@@ -1812,20 +1829,25 @@ async function loadMore() {
   if (loadingMore.value || loadingList.value || !activeDir.value) return
   if (sessions.value.length >= sessionTotal.value) return
   loadingMore.value = true
+  const loadAgent = agent.value
+  const loadDir = activeDir.value
   try {
     const page = await api.listSessions(
-      agent.value,
-      activeDir.value,
+      loadAgent,
+      loadDir,
       sessions.value.length,
       PAGE_SIZE,
       sessionListOptions(),
     )
+    if (agent.value !== loadAgent || activeDir.value !== loadDir) return
     sessions.value = [...sessions.value, ...page.sessions]
     sessionTotal.value = page.total
   } catch (e) {
+    if (agent.value !== loadAgent || activeDir.value !== loadDir) return
     notify(t('toast.loadMoreFail', { e: String(e) }), true)
   } finally {
-    loadingMore.value = false
+    // 若用户已切走（本请求过期），loading 状态交给新请求的 finally 复位。
+    if (agent.value === loadAgent && activeDir.value === loadDir) loadingMore.value = false
   }
 }
 
@@ -1839,21 +1861,25 @@ async function loadAllSessions() {
   if (!activeDir.value || loadingList.value || loadingMore.value) return
   if (sessions.value.length >= sessionTotal.value) return
   loadingMore.value = true
+  const loadAgent = agent.value
+  const loadDir = activeDir.value
   try {
     const page = await api.listSessions(
-      agent.value,
-      activeDir.value,
+      loadAgent,
+      loadDir,
       0,
       sessionTotal.value,
       sessionListOptions(),
     )
+    if (agent.value !== loadAgent || activeDir.value !== loadDir) return
     sessions.value = page.sessions
     sessionTotal.value = page.total
     syncTuiTabsFromCurrentSessions()
   } catch (e) {
+    if (agent.value !== loadAgent || activeDir.value !== loadDir) return
     notify(t('toast.loadMoreFail', { e: String(e) }), true)
   } finally {
-    loadingMore.value = false
+    if (agent.value === loadAgent && activeDir.value === loadDir) loadingMore.value = false
   }
 }
 
@@ -1911,21 +1937,25 @@ async function syncTuiTitlesNow() {
 async function refreshSessions() {
   if (!activeDir.value || loadingList.value) return
   loadingList.value = true
+  const loadAgent = agent.value
+  const loadDir = activeDir.value
   try {
     const page = await api.listSessions(
-      agent.value,
-      activeDir.value,
+      loadAgent,
+      loadDir,
       0,
       Math.max(PAGE_SIZE, sessions.value.length),
       sessionListOptions(),
     )
+    if (agent.value !== loadAgent || activeDir.value !== loadDir) return
     sessions.value = page.sessions
     sessionTotal.value = page.total
     syncTuiTabsFromCurrentSessions()
   } catch (e) {
+    if (agent.value !== loadAgent || activeDir.value !== loadDir) return
     notify(t('toast.loadSessionsFail', { e: String(e) }), true)
   } finally {
-    loadingList.value = false
+    if (agent.value === loadAgent && activeDir.value === loadDir) loadingList.value = false
   }
 }
 
@@ -2020,7 +2050,12 @@ async function openChat(s: SessionMeta, requestedPiLeaf?: string) {
       existing.session = s
     }
     existing.loadingMsgs = true
-    loadSessionTab(existing, existing.agent, s.path, requestedPiLeaf ?? existing.piLeafId).catch(() => {})
+    loadSessionTab(existing, existing.agent, s.path, requestedPiLeaf ?? existing.piLeafId)
+      .catch((e) => {
+        // 转录文件可能已被外部删除/移动：明确报错并停止 loading，避免 tab 永久转圈。
+        existing.loadingMsgs = false
+        notify(t('toast.readFail', { e: String(e) }), true)
+      })
     setActiveViewTab(existing.uiId)
     return
   }
@@ -2351,7 +2386,9 @@ function deleteSession(s: SessionMeta) {
       const proj = activeProject.value
       closeTabsByProject(proj.dirName)
       if (proj.bookmarked || proj.dirName.startsWith('bookmark:')) {
-        await api.removeBookmark(agent.value, proj.displayPath)
+        try {
+          await api.removeBookmark(agent.value, proj.displayPath)
+        } catch {}
       }
       activeDir.value = null
     }
@@ -2433,6 +2470,7 @@ function permanentDelete(item: TrashItem) {
     message: t('dialog.perm.body', { title: item.title }),
     okText: t('dialog.perm.ok'),
     danger: true,
+    confirmPhrase: t('dialog.confirmPhraseWord'),
     onOk: async () => {
       try {
         await api.permanentDeleteTrash(item.trashFile)
@@ -2492,17 +2530,25 @@ function batchPermanentDelete() {
     message: t('dialog.batchPerm.body', { n: items.length }),
     okText: t('dialog.batchPerm.ok'),
     danger: true,
+    confirmPhrase: t('dialog.confirmPhraseWord'),
     onOk: async () => {
+      const failedFiles = new Set<string>()
       let count = 0
       for (const it of items) {
         try {
           await api.permanentDeleteTrash(it.trashFile)
           count++
-        } catch { /* skip */ }
+        } catch {
+          failedFiles.add(it.trashFile)
+        }
       }
-      trash.value = trash.value.filter((x) => !keys.has(x.trashFile))
-      exitSelectMode()
-      notify(t('toast.batchPermDeleted', { n: count }))
+      trash.value = trash.value.filter((x) => !failedFiles.has(x.trashFile))
+      if (failedFiles.size) {
+        notify(t('toast.batchPermDeletePartial', { ok: count, n: items.length, failed: failedFiles.size }), true)
+      } else {
+        exitSelectMode()
+        notify(t('toast.batchPermDeleted', { n: count }))
+      }
     },
   })
 }
@@ -2523,13 +2569,15 @@ function batchDeleteSessions() {
       const srcRect = deleteSourceRect(items[0])
       for (const s of items) closeTabBySessionPath(s.path)
       const deleted = new Set<string>()
+      const failedCount = { count: 0 }
       for (const s of items) {
         try {
           await api.softDeleteSession(agent.value, s.path, dir)
           removeViewEverywhere(agent.value, s.id || s.path)
           deleted.add(s.path)
         } catch {
-          /* 跳过失败项，继续删除其余 */
+          failedCount.count += 1
+          /* 跳过失败项，继续删除其余；失败项保留在列表与选择集里供重试 */
         }
       }
       if (deleted.size) {
@@ -2552,10 +2600,14 @@ function batchDeleteSessions() {
         }
         activeDir.value = null
       }
-      exitSessionSelectMode()
+      if (failedCount.count > 0) {
+        notify(t('toast.batchDeletedPartial', { ok: deleted.size, n: items.length, failed: failedCount.count }), true)
+      } else {
+        exitSessionSelectMode()
+        notify(t('toast.batchDeleted', { n: deleted.size }))
+      }
       await loadProjects()
       api.listTrash().then((items) => { trash.value = items }).catch(() => {})
-      notify(t('toast.batchDeleted', { n: deleted.size }))
     },
   })
 }
@@ -2579,36 +2631,40 @@ async function batchExportSessions(kind: ExportKind) {
   // 这样多次批量导出不会互相覆盖，文件夹名一眼就能看出是什么时候、哪种格式的导出。
   // write_file 会自动 create_dir_all 父目录，不需要单独再发一次"建目录"命令。
   const dir = `${parent}/${batchExportFolderName(kind)}`
-  let ok = 0
-  let lastPath = ''
-  for (const s of items) {
-    try {
-      const msgs = await api.readSession(agent.value, s.path)
-      const fn =
-        kind === 'md'
-          ? exportMarkdownToDir
-          : kind === 'json'
-            ? exportJsonToDir
-            : exportHtmlToDir
-      if (kind === 'json' && agent.value === 'pi') {
-        const raw = await api.sessionExportJson('pi', s.path)
-        lastPath = await exportPiJsonToDir(s, raw, dir)
-      } else {
-        lastPath = await fn(s, msgs, agent.value, dir)
+let ok = 0
+      let failedCount = 0
+      let lastPath = ''
+      for (const s of items) {
+        try {
+          const msgs = await api.readSession(agent.value, s.path)
+          const fn =
+            kind === 'md'
+              ? exportMarkdownToDir
+              : kind === 'json'
+                ? exportJsonToDir
+                : exportHtmlToDir
+          if (kind === 'json' && agent.value === 'pi') {
+            const raw = await api.sessionExportJson('pi', s.path)
+            lastPath = await exportPiJsonToDir(s, raw, dir)
+          } else {
+            lastPath = await fn(s, msgs, agent.value, dir)
+          }
+          recordExport({ path: s.path, title: s.title, agent: agent.value, sessionId: s.id, cwd: s.cwd, exportedAt: Date.now() })
+          ok++
+        } catch {
+          failedCount++
+          /* 跳过失败项，继续导出其余 */
+        }
       }
-      recordExport({ path: s.path, title: s.title, agent: agent.value, sessionId: s.id, cwd: s.cwd, exportedAt: Date.now() })
-      ok++
-    } catch {
-      /* 跳过失败项，继续导出其余 */
-    }
-  }
-  exitSessionSelectMode()
-  if (ok > 0) {
-    notify(t('toast.batchExported', { n: ok, dir }))
-    if (lastPath) api.revealInFinder(lastPath).catch(() => {})
-  } else {
-    notify(t('toast.batchExportFail', { e: t('toast.batchExportNone') }), true)
-  }
+      exitSessionSelectMode()
+      if (ok > 0 && lastPath) api.revealInFinder(lastPath).catch(() => {})
+      if (failedCount > 0) {
+        notify(t('toast.batchExportPartial', { ok, failed: failedCount }), true)
+      } else if (ok > 0) {
+        notify(t('toast.batchExported', { n: ok, dir }))
+      } else {
+        notify(t('toast.batchExportFail', { e: t('toast.batchExportNone') }), true)
+      }
 }
 
 function clearTrash() {
@@ -2618,6 +2674,7 @@ function clearTrash() {
     message: t('dialog.empty.body', { n: trash.value.length }),
     okText: t('dialog.empty.ok'),
     danger: true,
+    confirmPhrase: t('dialog.confirmPhraseWord'),
     onOk: async () => {
       try {
         await api.emptyTrash()
@@ -3177,16 +3234,26 @@ function notifyArchivedBlock(cmd: string) {
 }
 
 /** 入口 1(GUI)：在当前项目里新开一个空的 live GUI chat。 */
-function newGuiSession() {
+async function newGuiSession() {
   if (_spawnLock) return
+  const cwd = activeProject.value?.displayPath || ''
+  if (!cwd) {
+    notify(t('toast.resumeNoCwd'), true)
+    return
+  }
   _spawnLock = true
-  startLiveChat({
-    agent: agent.value,
-    projectKey: activeProject.value?.dirName ?? activeDir.value ?? '',
-    cwd: activeProject.value?.displayPath || '',
-    title: t('list.action.newSessionGui'),
-  })
-  _spawnLock = false
+  try {
+    await startLiveChat({
+      agent: agent.value,
+      projectKey: activeProject.value?.dirName ?? activeDir.value ?? '',
+      cwd,
+      title: t('list.action.newSessionGui'),
+    })
+  } catch (e) {
+    notify(`${e}`, true)
+  } finally {
+    _spawnLock = false
+  }
 }
 
 /** `/fork`：把当前 live chat **克隆**成一个独立的新会话 —— 后端在磁盘上复制一份 transcript
@@ -3625,6 +3692,9 @@ const menuHandlers: MenuHandlers = {
   'theme:system': () => setTheme('system'),
   'theme:codex': () => setTheme('codex'),
   'theme:dracula': () => setTheme('dracula'),
+  'theme:nord': () => setTheme('nord'),
+  'theme:catppuccin': () => setTheme('catppuccin'),
+  'theme:gruvbox': () => setTheme('gruvbox'),
   'lang:en': () => setLang('en'),
   'lang:zh': () => setLang('zh'),
   'lang:zh-TW': () => setLang('zh-TW'),
@@ -3680,6 +3750,9 @@ const windowMenus = computed<WindowMenuGroup[]>(() => [
           { type: 'item', id: 'theme:system', label: t('menu.view.theme.system'), checked: theme.value === 'system' },
           { type: 'item', id: 'theme:codex', label: t('menu.view.theme.codex'), checked: theme.value === 'codex' },
           { type: 'item', id: 'theme:dracula', label: t('menu.view.theme.dracula'), checked: theme.value === 'dracula' },
+          { type: 'item', id: 'theme:nord', label: t('menu.view.theme.nord'), checked: theme.value === 'nord' },
+          { type: 'item', id: 'theme:catppuccin', label: t('menu.view.theme.catppuccin'), checked: theme.value === 'catppuccin' },
+          { type: 'item', id: 'theme:gruvbox', label: t('menu.view.theme.gruvbox'), checked: theme.value === 'gruvbox' },
         ],
       },
       {
@@ -4410,6 +4483,8 @@ onUnmounted(() => {
   menuUnlisten = null
   window.clearInterval(tuiTitleSyncTimer)
   tuiTitleSyncTimer = 0
+  clearTimeout(toastTimer)
+  toastTimer = undefined
   liveUnlisteners.forEach((u) => u())
   liveUnlisteners = []
   // 清理所有 view tab 的定时器
@@ -4676,6 +4751,7 @@ provide<PaneActions>(PaneActionsKey, {
           :session-total="sessionTotal"
           :loading-list="loadingList"
           :loading-more="loadingMore"
+          :session-list-error="sessionListError"
           :open-trash-item="openTrashItem"
           :has-git="projectHasGit"
         />
@@ -4691,6 +4767,7 @@ provide<PaneActions>(PaneActionsKey, {
       :ok-text="confirm.okText"
       :danger="confirm.danger"
       :alt-text="confirm.altText"
+      :confirm-phrase="confirm.confirmPhrase"
       @confirm="runConfirm"
       @cancel="confirm.show = false"
       @alt="runAlt"
@@ -4813,6 +4890,8 @@ provide<PaneActions>(PaneActionsKey, {
         v-if="toast.show"
         class="toast"
         :class="{ error: toast.error }"
+        :role="toast.error ? 'alert' : 'status'"
+        :aria-live="toast.error ? 'assertive' : 'polite'"
         @click="toast.error && dismissToast()"
       >
         <span class="toast-msg" @click.stop>{{ toast.msg }}</span>

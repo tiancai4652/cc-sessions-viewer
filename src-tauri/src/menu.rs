@@ -155,12 +155,27 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         CheckMenuItem::with_id(app, "theme:codex", "Codex", true, false, None::<&str>)?;
     let theme_dracula =
         CheckMenuItem::with_id(app, "theme:dracula", "Dracula", true, false, None::<&str>)?;
+    let theme_nord =
+        CheckMenuItem::with_id(app, "theme:nord", "Nord", true, false, None::<&str>)?;
+    let theme_catppuccin = CheckMenuItem::with_id(
+        app,
+        "theme:catppuccin",
+        "Catppuccin",
+        true,
+        false,
+        None::<&str>,
+    )?;
+    let theme_gruvbox =
+        CheckMenuItem::with_id(app, "theme:gruvbox", "Gruvbox", true, false, None::<&str>)?;
     let theme_menu = SubmenuBuilder::new(app, "Theme")
         .item(&theme_light)
         .item(&theme_dark)
         .item(&theme_system)
         .item(&theme_codex)
         .item(&theme_dracula)
+        .item(&theme_nord)
+        .item(&theme_catppuccin)
+        .item(&theme_gruvbox)
         .build()?;
     // Language 子菜单 —— 四选一。
     let lang_en = CheckMenuItem::with_id(app, "lang:en", "English", true, false, None::<&str>)?;
@@ -255,6 +270,9 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             ("system".into(), theme_system),
             ("codex".into(), theme_codex),
             ("dracula".into(), theme_dracula),
+            ("nord".into(), theme_nord),
+            ("catppuccin".into(), theme_catppuccin),
+            ("gruvbox".into(), theme_gruvbox),
         ],
         lang_items: vec![
             ("en".into(), lang_en),

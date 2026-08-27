@@ -223,6 +223,132 @@
   --shadow-lg: 0 0 0 1px rgba(248, 248, 242, 0.10), 0 16px 50px rgba(0, 0, 0, 0.55);
 }
 
+/* ---------- Nord（北极冰蓝，冷色调） ---------- */
+:root.theme-nord {
+  --bg: #2e3440;
+  --surface: #2e3440;
+  --surface-2: #292f3a;
+  --sidebar-bg: var(--bg);
+  --surface-hover: #3b4252;
+  --surface-active: #434c5e;
+  --line: #3b4252;
+  --line-strong: #4c566a;
+  --wallpaper-line-rgb: 236 239 244;
+  --text: #eceff4;
+  --text-dim: #d8dee9;
+  --text-mute: #8890a0;
+  --accent: #88c0d0;
+  --accent-soft: rgba(136, 192, 208, 0.16);
+  --link: #81a1c1;
+  --brand-claude: #d08770;
+  --brand-codex: #a3be8c;
+  --brand-agy: #b48ead;
+  --brand-opencode: #d8dee9;
+  --brand-grok: #eceff4;
+  --brand: var(--brand-claude);
+  --brand-soft: rgba(208, 135, 112, 0.16);
+  --danger: #bf616a;
+  --danger-soft: rgba(191, 97, 106, 0.16);
+  --status-running: #b48ead;
+  --status-done: #a3be8c;
+  --status-blocked: #ebcb8b;
+  --status-error: #bf616a;
+  --user-bubble: #3b4252;
+  --assistant-bubble: transparent;
+  --code-bg: #3b4252;
+  --code-fg: #eceff4;
+  --diff-added: #a3be8c;
+  --diff-removed: #bf616a;
+  --skill: #b48ead;
+  --shadow-sm: 0 0 0 1px rgba(236, 239, 244, 0.06);
+  --shadow-md: 0 0 0 1px rgba(236, 239, 244, 0.08), 0 2px 8px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 0 0 1px rgba(236, 239, 244, 0.10), 0 16px 50px rgba(0, 0, 0, 0.55);
+}
+
+/* ---------- Catppuccin Mocha（柔和暖紫） ---------- */
+:root.theme-catppuccin {
+  --bg: #1e1e2e;
+  --surface: #1e1e2e;
+  --surface-2: #181825;
+  --sidebar-bg: var(--bg);
+  --surface-hover: #313244;
+  --surface-active: #45475a;
+  --line: #313244;
+  --line-strong: #585b70;
+  --wallpaper-line-rgb: 205 214 244;
+  --text: #cdd6f4;
+  --text-dim: #bac2de;
+  --text-mute: #8f97b3;
+  --accent: #89b4fa;
+  --accent-soft: rgba(137, 180, 250, 0.16);
+  --link: #89b4fa;
+  --brand-claude: #fab387;
+  --brand-codex: #a6e3a1;
+  --brand-agy: #cba6f7;
+  --brand-opencode: #bac2de;
+  --brand-grok: #cdd6f4;
+  --brand: var(--brand-claude);
+  --brand-soft: rgba(250, 179, 135, 0.16);
+  --danger: #f38ba8;
+  --danger-soft: rgba(243, 139, 168, 0.16);
+  --status-running: #cba6f7;
+  --status-done: #a6e3a1;
+  --status-blocked: #f9e2af;
+  --status-error: #f38ba8;
+  --user-bubble: #313244;
+  --assistant-bubble: transparent;
+  --code-bg: #181825;
+  --code-fg: #cdd6f4;
+  --diff-added: #a6e3a1;
+  --diff-removed: #f38ba8;
+  --skill: #f5c2e7;
+  --shadow-sm: 0 0 0 1px rgba(205, 214, 244, 0.06);
+  --shadow-md: 0 0 0 1px rgba(205, 214, 244, 0.08), 0 2px 8px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 0 0 1px rgba(205, 214, 244, 0.10), 0 16px 50px rgba(0, 0, 0, 0.55);
+}
+
+/* ---------- Gruvbox Dark（暖褐复古） ---------- */
+:root.theme-gruvbox {
+  --bg: #282828;
+  --surface: #282828;
+  --surface-2: #1d2021;
+  --sidebar-bg: var(--bg);
+  --surface-hover: #3c3836;
+  --surface-active: #504945;
+  --line: #3c3836;
+  --line-strong: #665c54;
+  --wallpaper-line-rgb: 235 219 178;
+  --text: #ebdbb2;
+  --text-dim: #d5c4a1;
+  --text-mute: #a89984;
+  --accent: #d65d0e;
+  --accent-soft: rgba(214, 93, 14, 0.16);
+  --link: #83a598;
+  --brand-claude: #fe8019;
+  --brand-codex: #b8bb26;
+  --brand-agy: #d3869b;
+  --brand-opencode: #d5c4a1;
+  --brand-grok: #ebdbb2;
+  --brand: var(--brand-claude);
+  --brand-soft: rgba(254, 128, 25, 0.16);
+  --danger: #fb4934;
+  --danger-soft: rgba(251, 73, 52, 0.16);
+  --status-running: #d3869b;
+  --status-done: #b8bb26;
+  --status-blocked: #fabd2f;
+  --status-error: #fb4934;
+  --user-bubble: #3c3836;
+  --assistant-bubble: transparent;
+  --code-bg: #1d2021;
+  --code-fg: #ebdbb2;
+  --diff-added: #b8bb26;
+  --diff-removed: #fb4934;
+  --skill: #d3869b;
+  --shadow-sm: 0 0 0 1px rgba(235, 219, 178, 0.06);
+  --shadow-md: 0 0 0 1px rgba(235, 219, 178, 0.08), 0 2px 8px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 0 0 1px rgba(235, 219, 178, 0.10), 0 16px 50px rgba(0, 0, 0, 0.55);
+}
+
 /* Brand swap by agent (used only for tiny accents like project count badge) */
 .app.agent-codex {
   --brand: var(--brand-codex);
@@ -5239,6 +5365,18 @@ body.is-tab-reordering * {
   --terminal-inverse-bg: #44475a;
   --terminal-inverse-fg: #f8f8f2;
 }
+.theme-nord .terminal-codex-tui {
+  --terminal-inverse-bg: #3b4252;
+  --terminal-inverse-fg: #eceff4;
+}
+.theme-catppuccin .terminal-codex-tui {
+  --terminal-inverse-bg: #313244;
+  --terminal-inverse-fg: #cdd6f4;
+}
+.theme-gruvbox .terminal-codex-tui {
+  --terminal-inverse-bg: #3c3836;
+  --terminal-inverse-fg: #ebdbb2;
+}
 .terminal-host .xterm,
 .terminal-host .xterm-viewport {
   width: 100% !important;
@@ -5411,6 +5549,29 @@ body.is-tab-reordering * {
 /* Action buttons keep their natural width — never shrink so the label wraps. */
 .modal-actions .btn {
   flex-shrink: 0;
+}
+.confirm-phrase {
+  margin: 0 0 16px;
+}
+.confirm-phrase label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.confirm-phrase input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.confirm-phrase input:focus {
+  border-color: var(--accent);
 }
 
 /* ---------- 远程主机管理（HostManagerModal） ---------- */
@@ -7198,6 +7359,18 @@ body.is-tab-reordering * {
 .theme-swatch-dracula {
   background: #282a36;
   color: #ff79c6;
+}
+.theme-swatch-nord {
+  background: #2e3440;
+  color: #88c0d0;
+}
+.theme-swatch-catppuccin {
+  background: #1e1e2e;
+  color: #89b4fa;
+}
+.theme-swatch-gruvbox {
+  background: #282828;
+  color: #d65d0e;
 }
 
 /* 主题三选一卡片网格 */

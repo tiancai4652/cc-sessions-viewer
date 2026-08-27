@@ -301,8 +301,10 @@ describe('SettingsModal', () => {
     const dropdowns = wrapper.findAll('.set-dropdown-btn')
     await dropdowns[0].trigger('click')
     const items = wrapper.findAll('.set-dropdown-item')
-    // find the Dracula option (last one)
-    await items[items.length - 1].trigger('click')
+    // find the Dracula option by label (it is no longer the last one)
+    const dracula = items.find((it) => it.text().includes('Dracula'))
+    expect(dracula).toBeTruthy()
+    await dracula!.trigger('click')
     expect(theme.value).toBe('dracula')
   })
 

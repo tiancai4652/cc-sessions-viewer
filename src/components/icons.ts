@@ -299,6 +299,9 @@ const IconCmuxRaw = defineComponent({
     return () => {
       const isDark = document.documentElement.classList.contains('theme-dark')
         || document.documentElement.classList.contains('theme-dracula')
+        || document.documentElement.classList.contains('theme-nord')
+        || document.documentElement.classList.contains('theme-catppuccin')
+        || document.documentElement.classList.contains('theme-gruvbox')
       return h('img', {
         src: isDark ? cmuxIconLight : cmuxIconDark,
         'aria-hidden': 'true',

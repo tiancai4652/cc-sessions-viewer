@@ -58,7 +58,7 @@ describe('Sidebar', () => {
   it('emits select-project with the project dirName', async () => {
     const wrapper = factory({ projects: [project({ dirName: 'proj-x' })] })
     await wrapper.find('.proj-item').trigger('click')
-    expect(wrapper.emitted('select-project')![0]).toEqual(['proj-x'])
+    expect(wrapper.emitted('select-project')![0]).toEqual(['proj-x', null])
   })
 
   it('emits context-menu on right-click', async () => {
@@ -67,9 +67,11 @@ describe('Sidebar', () => {
     expect(wrapper.emitted('context-menu')).toHaveLength(1)
   })
 
-  it('emits open-settings from the footer button', async () => {
+  it('emits open-settings from the footer settings button', async () => {
     const wrapper = factory()
-    await wrapper.find('.trash-tab').trigger('click')
+    // 页脚第一个按钮是主机管理（open-hosts），第二个才是设置。
+    const settingsBtn = wrapper.findAll('.trash-tab')[1]
+    await settingsBtn.trigger('click')
     expect(wrapper.emitted('open-settings')).toHaveLength(1)
   })
 

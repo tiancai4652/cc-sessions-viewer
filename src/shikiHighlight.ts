@@ -110,7 +110,12 @@ function getHighlighter(): Promise<HighlighterCore> {
 
 function currentTheme(): typeof THEMES[number] {
   const el = document.documentElement
-  if (el.classList.contains('theme-dracula')) return 'dracula'
+  if (
+    el.classList.contains('theme-dracula') ||
+    el.classList.contains('theme-nord') ||
+    el.classList.contains('theme-catppuccin') ||
+    el.classList.contains('theme-gruvbox')
+  ) return 'dracula'
   if (el.classList.contains('theme-dark')) return 'github-dark'
   return 'github-light'
 }

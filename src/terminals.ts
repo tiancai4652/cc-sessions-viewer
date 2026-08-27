@@ -614,6 +614,81 @@ function xtermTheme(isDark: boolean) {
       brightWhite: '#ffffff',
     }
   }
+  if (theme.value === 'nord') {
+    return {
+      background: background ?? '#2e3440',
+      foreground: '#eceff4',
+      cursor: '#eceff4',
+      cursorAccent: '#2e3440',
+      selectionBackground: 'rgba(236,239,244,0.18)',
+      black: '#3b4252',
+      red: '#bf616a',
+      green: '#a3be8c',
+      yellow: '#ebcb8b',
+      blue: '#81a1c1',
+      magenta: '#b48ead',
+      cyan: '#88c0d0',
+      white: '#e5e9f0',
+      brightBlack: '#4c566a',
+      brightRed: '#d08770',
+      brightGreen: '#b5d396',
+      brightYellow: '#f0d399',
+      brightBlue: '#8eb4d0',
+      brightMagenta: '#c0a0c0',
+      brightCyan: '#94cbdb',
+      brightWhite: '#eceff4',
+    }
+  }
+  if (theme.value === 'catppuccin') {
+    return {
+      background: background ?? '#1e1e2e',
+      foreground: '#cdd6f4',
+      cursor: '#cdd6f4',
+      cursorAccent: '#1e1e2e',
+      selectionBackground: 'rgba(205,214,244,0.18)',
+      black: '#45475a',
+      red: '#f38ba8',
+      green: '#a6e3a1',
+      yellow: '#f9e2af',
+      blue: '#89b4fa',
+      magenta: '#cba6f7',
+      cyan: '#94e2d5',
+      white: '#bac2de',
+      brightBlack: '#585b70',
+      brightRed: '#f5a0b8',
+      brightGreen: '#b4e8b0',
+      brightYellow: '#fae8be',
+      brightBlue: '#9bc0fb',
+      brightMagenta: '#d4b4f9',
+      brightCyan: '#a0e8db',
+      brightWhite: '#cdd6f4',
+    }
+  }
+  if (theme.value === 'gruvbox') {
+    return {
+      background: background ?? '#282828',
+      foreground: '#ebdbb2',
+      cursor: '#ebdbb2',
+      cursorAccent: '#282828',
+      selectionBackground: 'rgba(235,219,178,0.18)',
+      black: '#3c3836',
+      red: '#fb4934',
+      green: '#b8bb26',
+      yellow: '#fabd2f',
+      blue: '#83a598',
+      magenta: '#d3869b',
+      cyan: '#8ec07c',
+      white: '#d5c4a1',
+      brightBlack: '#665c54',
+      brightRed: '#fe8019',
+      brightGreen: '#c6d05a',
+      brightYellow: '#fbd75a',
+      brightBlue: '#8eb3c0',
+      brightMagenta: '#d89ba8',
+      brightCyan: '#9bcb8a',
+      brightWhite: '#ebdbb2',
+    }
+  }
   return isDark
     ? {
         background: background ?? '#0a0a0a',
@@ -671,7 +746,12 @@ function systemDarkActive(): boolean {
 }
 
 function isDarkActive(): boolean {
-  return theme.value === 'dark' || theme.value === 'dracula' || (theme.value === 'system' && systemDarkActive())
+  return theme.value === 'dark'
+    || theme.value === 'dracula'
+    || theme.value === 'nord'
+    || theme.value === 'catppuccin'
+    || theme.value === 'gruvbox'
+    || (theme.value === 'system' && systemDarkActive())
 }
 
 function terminalColorScheme(): 'light' | 'dark' {
@@ -734,6 +814,15 @@ function isNeutralForegroundCell(cell: XtermMutableCell): boolean {
 function codexUserMessageThemeColors(): { bg: number; fg: number } {
   if (theme.value === 'dracula') {
     return { bg: rgbToPacked(0x44, 0x47, 0x5a), fg: rgbToPacked(0xf8, 0xf8, 0xf2) }
+  }
+  if (theme.value === 'nord') {
+    return { bg: rgbToPacked(0x3b, 0x42, 0x52), fg: rgbToPacked(0xec, 0xef, 0xf4) }
+  }
+  if (theme.value === 'catppuccin') {
+    return { bg: rgbToPacked(0x31, 0x32, 0x44), fg: rgbToPacked(0xcd, 0xd6, 0xf4) }
+  }
+  if (theme.value === 'gruvbox') {
+    return { bg: rgbToPacked(0x3c, 0x38, 0x36), fg: rgbToPacked(0xeb, 0xdb, 0xb2) }
   }
   if (isDarkActive()) {
     return { bg: rgbToPacked(0x1f, 0x1f, 0x1f), fg: rgbToPacked(0xed, 0xed, 0xed) }

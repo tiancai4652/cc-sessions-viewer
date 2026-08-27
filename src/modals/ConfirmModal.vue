@@ -1,13 +1,16 @@
 <script setup lang="ts">
+import { nextTick, ref, watch } from 'vue'
 import { t } from '../i18n'
 
-defineProps<{
+const props = defineProps<{
   show: boolean
   title: string
   message: string
   okText: string
   danger: boolean
   altText?: string
+  /** 非空时要求输入该确认词才能点确认 —— 用于不可撤销操作。 */
+  confirmPhrase?: string
 }>()
 
 const emit = defineEmits<{
@@ -15,14 +18,69 @@ const emit = defineEmits<{
   (e: 'cancel'): void
   (e: 'alt'): void
 }>()
+
+const confirmBtn = ref<HTMLButtonElement>()
+const phraseInput = ref<HTMLInputElement>()
+const phrase = ref('')
+
+// 打开时聚焦主按钮：让 Enter 直接确认、Tab 到其它按钮，键盘全程可操作。
+// 需要输入确认词时改聚焦输入框。
+watch(
+  () => props.show,
+  (open) => {
+    if (open) {
+      phrase.value = ''
+      void nextTick(() => {
+        if (props.confirmPhrase) phraseInput.value?.focus()
+        else confirmBtn.value?.focus()
+      })
+    }
+  },
+)
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('cancel')
+    return
+  }
+  // Enter 全局确认；但焦点在按钮 / 输入框上时交给控件原生行为（按钮会自己触发 click），
+  // 避免按一下同时触发 cancel+confirm。
+  if (e.key === 'Enter') {
+    const tag = (e.target as HTMLElement | null)?.tagName
+    if (tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'INPUT') return
+    e.preventDefault()
+    emit('confirm')
+  }
+}
 </script>
 
 <template>
   <Transition name="fade">
-    <div v-if="show" class="app-overlay app-overlay-confirm" @click.self="emit('cancel')">
+    <div
+      v-if="show"
+      class="app-overlay app-overlay-confirm"
+      @click.self="emit('cancel')"
+      @keydown="onKeydown"
+    >
       <div class="modal">
         <h3>{{ title }}</h3>
         <p>{{ message }}</p>
+        <div v-if="confirmPhrase" class="confirm-phrase">
+          <label for="confirm-phrase-input">
+            {{ t('dialog.confirmPhraseHint', { word: confirmPhrase }) }}
+          </label>
+          <input
+            id="confirm-phrase-input"
+            ref="phraseInput"
+            v-model="phrase"
+            type="text"
+            :placeholder="confirmPhrase"
+            autocomplete="off"
+            spellcheck="false"
+            @keydown.enter.prevent="phrase === confirmPhrase && emit('confirm')"
+          />
+        </div>
         <div class="modal-actions">
           <button class="btn" @click="emit('cancel')">
             {{ t('common.cancel') }}
@@ -35,8 +93,10 @@ const emit = defineEmits<{
             {{ altText }}
           </button>
           <button
+            ref="confirmBtn"
             class="btn"
             :class="danger ? 'danger' : 'primary'"
+            :disabled="!!confirmPhrase && phrase !== confirmPhrase"
             @click="emit('confirm')"
           >
             {{ okText }}
@@ -46,3 +106,4 @@ const emit = defineEmits<{
     </div>
   </Transition>
 </template>
+

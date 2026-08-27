@@ -4,7 +4,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import type { Agent, StatsRange, StatsScope } from './types'
 
 export type Lang = 'en' | 'zh' | 'zh-TW' | 'ja'
-export type Theme = 'light' | 'dark' | 'system' | 'codex' | 'dracula'
+export type Theme = 'light' | 'dark' | 'system' | 'codex' | 'dracula' | 'nord' | 'catppuccin' | 'gruvbox'
 
 const LANG_KEY = 'lang'
 const THEME_KEY = 'theme'
@@ -63,6 +63,7 @@ export const lang = ref<Lang>(
 function readTheme(): Theme {
   const v = localStorage.getItem(THEME_KEY)
   return v === 'light' || v === 'dark' || v === 'system' || v === 'codex' || v === 'dracula'
+    || v === 'nord' || v === 'catppuccin' || v === 'gruvbox'
     ? v
     : 'system'
 }
@@ -511,17 +512,32 @@ function systemDark(): boolean {
 }
 
 export function applyTheme() {
-  const dark = theme.value === 'dark' || theme.value === 'dracula' || (theme.value === 'system' && systemDark())
+  const dark = isDarkTheme(theme.value)
   document.documentElement.classList.toggle('theme-dark', dark)
   document.documentElement.classList.toggle('theme-codex', theme.value === 'codex')
   document.documentElement.classList.toggle('theme-dracula', theme.value === 'dracula')
+  document.documentElement.classList.toggle('theme-nord', theme.value === 'nord')
+  document.documentElement.classList.toggle('theme-catppuccin', theme.value === 'catppuccin')
+  document.documentElement.classList.toggle('theme-gruvbox', theme.value === 'gruvbox')
+}
+
+/** 该主题是否为深色系（决定深色变体 / 标题栏 / 图表配色等）。 */
+export function isDarkTheme(t: Theme): boolean {
+  return (
+    t === 'dark' ||
+    t === 'dracula' ||
+    t === 'nord' ||
+    t === 'catppuccin' ||
+    t === 'gruvbox' ||
+    (t === 'system' && systemDark())
+  )
 }
 
 /** 原生窗口外观该钉到哪一态（同步标题栏 / 失焦红绿灯灰圈的对比）。
  *  'system' 返回 null —— 交还系统自动跟随，不固定，免得破坏 prefers-color-scheme。 */
 export function nativeAppearance(t: Theme): 'dark' | 'light' | null {
   if (t === 'system') return null
-  return t === 'dark' || t === 'dracula' ? 'dark' : 'light'
+  return isDarkTheme(t) ? 'dark' : 'light'
 }
 
 // 主题变化或系统外观变化时自动应用
