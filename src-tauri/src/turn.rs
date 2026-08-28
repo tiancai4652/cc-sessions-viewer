@@ -63,6 +63,7 @@ pub struct TurnHookInstallResult {
     pub kimi_config_path: String,
     pub pi_extension_path: String,
     pub pi_settings_path: String,
+    pub opencode_plugin_path: String,
 }
 
 #[derive(Serialize)]
@@ -101,6 +102,7 @@ pub struct TurnHookStatus {
     pub grok: TurnHookAgentStatus,
     pub kimicode: TurnHookAgentStatus,
     pub pi: TurnHookAgentStatus,
+    pub opencode: TurnHookAgentStatus,
 }
 
 const CLAUDE_TURN_HOOKS: [(&str, &str, Option<&str>); 5] = [
@@ -138,6 +140,15 @@ const KIMI_TURN_HOOKS: [(&str, &str); 5] = [
     ("StopFailure", "failed"),
     ("PermissionRequest", "blocked"),
     ("Interrupt", "completed"),
+];
+
+/// opencode 没有 hook 配置文件，靠 plugin 事件桥（`opencode_watch_plugin.js`）。
+/// 事件名用于设置页展示；状态映射在 plugin 内完成。
+const OPENCODE_TURN_HOOKS: [(&str, &str); 4] = [
+    ("session.status", "started"),
+    ("session.idle", "completed"),
+    ("session.error", "failed"),
+    ("permission.updated", "blocked"),
 ];
 
 fn default_turn_signal_source() -> String {
@@ -323,7 +334,7 @@ pub fn emit_turn_signal(app: &AppHandle, mut payload: TerminalTurnPayload) -> Re
     }
     if !matches!(
         payload.agent.as_str(),
-        "claude" | "codex" | "agy" | "grok" | "kimicode" | "pi"
+        "claude" | "codex" | "agy" | "grok" | "kimicode" | "pi" | "opencode"
     ) {
         return Err("Unknown agent".to_string());
     }
@@ -599,6 +610,7 @@ pub fn install_turn_hooks() -> Result<TurnHookInstallResult, String> {
     install_grok_turn_hooks(&grok_config_path, &script_path, &signal_path)?;
     install_kimi_turn_hooks(&kimi_config_path, &script_path, &signal_path)?;
     let (pi_extension_path, pi_settings_path) = install_pi_turn_extension(&signal_path)?;
+    let opencode_plugin_path = install_opencode_watch_plugin(&signal_path)?;
 
     Ok(TurnHookInstallResult {
         claude_settings_path: settings_path.to_string_lossy().to_string(),
@@ -608,6 +620,7 @@ pub fn install_turn_hooks() -> Result<TurnHookInstallResult, String> {
         kimi_config_path: kimi_config_path.to_string_lossy().to_string(),
         pi_extension_path: pi_extension_path.to_string_lossy().to_string(),
         pi_settings_path: pi_settings_path.to_string_lossy().to_string(),
+        opencode_plugin_path: opencode_plugin_path.to_string_lossy().to_string(),
     })
 }
 
@@ -704,6 +717,7 @@ pub fn turn_hook_status() -> Result<TurnHookStatus, String> {
     let kimicode = hook_agent_status(kimi_path, kimi_events, kimi_hooks);
 
     let pi = pi_turn_hook_status(&signal_path)?;
+    let opencode = opencode_turn_hook_status(&signal_path)?;
 
     Ok(TurnHookStatus {
         enabled: claude.installed
@@ -711,13 +725,15 @@ pub fn turn_hook_status() -> Result<TurnHookStatus, String> {
             && agy.installed
             && grok.installed
             && kimicode.installed
-            && pi.installed,
+            && pi.installed
+            && opencode.installed,
         claude,
         codex,
         agy,
         grok,
         kimicode,
         pi,
+        opencode,
     })
 }
 
@@ -983,6 +999,78 @@ fn hook_agent_status(
         events,
         hooks,
     }
+}
+
+/// opencode 全局 config 目录（plugin 放这里；兼容 OPENCODE_CONFIG_DIR 环境变量）。
+fn opencode_config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("opencode")
+}
+
+fn opencode_plugin_path() -> PathBuf {
+    opencode_config_dir().join("plugins").join("cc-sessions-viewer-watch.js")
+}
+
+/// opencode plugin 源码模板：信号文件路径在安装时烧进去（与 pi 扩展同法）。
+fn opencode_watch_plugin_source(signal_path: &Path) -> String {
+    let signal = serde_json::to_string(&signal_path.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    include_str!("opencode_watch_plugin.js").replace("__SIGNAL_PATH__", &signal)
+}
+
+fn install_opencode_watch_plugin(signal_path: &Path) -> Result<PathBuf, String> {
+    let plugin_path = opencode_plugin_path();
+    if let Some(parent) = plugin_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create opencode plugin directory: {e}"))?;
+    }
+    let source = opencode_watch_plugin_source(signal_path);
+    fs::write(&plugin_path, source).map_err(|e| format!("Failed to write opencode plugin: {e}"))?;
+    Ok(plugin_path)
+}
+
+fn opencode_plugin_matches(plugin_path: &Path, signal_path: &Path) -> bool {
+    fs::read_to_string(plugin_path)
+        .ok()
+        .is_some_and(|raw| raw == opencode_watch_plugin_source(signal_path))
+}
+
+fn opencode_turn_hook_status(signal_path: &Path) -> Result<TurnHookAgentStatus, String> {
+    let plugin_path = opencode_plugin_path();
+    let installed = opencode_plugin_matches(&plugin_path, signal_path)
+        && fs::metadata(signal_path).is_ok_and(|metadata| metadata.is_file());
+    let events = OPENCODE_TURN_HOOKS
+        .iter()
+        .map(|(name, _state)| TurnHookEventStatus {
+            name: name.to_string(),
+            installed,
+        })
+        .collect();
+    let hooks = if installed {
+        vec![TurnHookEntry {
+            event: "plugin".to_string(),
+            category: None,
+            matcher: None,
+            hook_type: "plugin".to_string(),
+            detail: plugin_path.to_string_lossy().to_string(),
+            managed: true,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(TurnHookAgentStatus {
+        installed,
+        config_path: plugin_path.to_string_lossy().to_string(),
+        events,
+        hooks,
+    })
 }
 
 fn collect_grouped_hooks(
@@ -2318,5 +2406,32 @@ timeout = 2
             1
         );
         assert!(merge_pi_extension_settings(&mut json!({"extensions": {}}), extension).is_err());
+    }
+
+    #[test]
+    fn opencode_plugin_source_bakes_signal_path_and_bridges_events() {
+        let signal = Path::new("/tmp/cc-sessions-viewer/turn-signals.jsonl");
+        let source = opencode_watch_plugin_source(signal);
+        // 信号路径被烧进常量（JSON 字符串字面量）。
+        assert!(source.contains("__SIGNAL_PATH__") == false);
+        // 信号路径是 JSON 字符串字面量（含引号），不会被外套一层引号。
+        assert!(source.contains(r#"const SIGNAL_PATH = "/tmp/cc-sessions-viewer/turn-signals.jsonl";"#));
+        // 确保没有双引号嵌套（模板引号修正：替换值自带引号，模板不再外套）。
+        assert!(!source.contains(r#"const SIGNAL_PATH = """#));
+        // 事件桥覆盖 started / completed / failed / blocked。
+        assert!(source.contains("\"session.status\""));
+        assert!(source.contains("\"session.idle\""));
+        assert!(source.contains("\"session.error\""));
+        assert!(source.contains("\"permission.updated\""));
+        assert!(source.contains("agent: \"opencode\""));
+        assert!(source.contains("opencode://"));
+        // 安装匹配自洽。
+        let tmp = std::env::temp_dir().join(format!(
+            "cc-sessions-viewer-opencode-plugin-{}.js",
+            std::process::id()
+        ));
+        fs::write(&tmp, &source).unwrap();
+        assert!(opencode_plugin_matches(&tmp, signal));
+        fs::remove_file(&tmp).ok();
     }
 }

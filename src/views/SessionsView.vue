@@ -37,7 +37,17 @@ import {
   IconChat,
   IconGitBranch,
   IconInfo,
+  IconStar,
 } from '../components/icons'
+import WatchStatusBadge from '../components/WatchStatusBadge.vue'
+import { activeHostId } from '../hostState'
+import {
+  isWatched,
+  MAX_WATCHED_SESSIONS,
+  toggleWatch,
+  watchStatus,
+  watchedSessions,
+} from '../sessionWatch'
 import CreationSortIcon from '../components/CreationSortIcon.vue'
 import NewMenu from '../components/NewMenu.vue'
 import GitBranchControl from '../components/GitBranchControl.vue'
@@ -457,6 +467,29 @@ function onCardClick(s: SessionMeta) {
   else emit('open', s)
 }
 
+function sessionWatchActive(s: SessionMeta): boolean {
+  return isWatched(props.agent, s.path, activeHostId.value)
+}
+
+function onToggleWatch(s: SessionMeta) {
+  toggleWatch({
+    agent: props.agent,
+    hostId: activeHostId.value,
+    path: s.path,
+    projectKey: props.project.dirName,
+    title: s.title || shortName(s.path),
+    sessionId: s.id,
+  })
+}
+
+function sessionWatchStatus(s: SessionMeta) {
+  return watchStatus(props.agent, s.path, activeHostId.value)
+}
+
+function watchToggleDisabled(s: SessionMeta): boolean {
+  return !sessionWatchActive(s) && watchedSessions.value.length >= MAX_WATCHED_SESSIONS
+}
+
 onUnmounted(() => {
   clearTimeout(scrollIdle)
   window.clearTimeout(searchDebounceTimer)
@@ -853,6 +886,10 @@ defineExpose({ scrollEl })
             :key="i"
             :class="{ 'kw-hit': seg.hit }"
           >{{ seg.text }}</span></span>
+          <WatchStatusBadge
+            v-if="sessionWatchActive(s)"
+            :status="sessionWatchStatus(s)"
+          />
           <button
             v-if="!sessionSelectMode"
             class="title-rename-ic"
@@ -904,6 +941,15 @@ defineExpose({ scrollEl })
         </div>
       </div>
       <div v-if="!sessionSelectMode" class="session-actions">
+        <button
+          class="icon-btn session-watch-btn"
+          :class="{ active: sessionWatchActive(s) }"
+          :disabled="watchToggleDisabled(s)"
+          v-tooltip="sessionWatchActive(s) ? t('watch.action.unfollow') : t('watch.action.follow')"
+          @click.stop="onToggleWatch(s)"
+        >
+          <IconStar />
+        </button>
         <button
           v-if="chatSupported(agent) && project.exists"
           class="icon-btn"

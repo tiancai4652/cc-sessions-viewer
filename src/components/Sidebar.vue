@@ -4,9 +4,11 @@ import type { Agent, ProjectInfo } from '../types'
 import { shortName } from '../format'
 import { t } from '../i18n'
 import { IconDownload, IconRefresh, IconSettings, IconClose, IconCheck, IconTrash, IconSelect, IconGitBranch, IconMonitor, agentIcons } from './icons'
+import SidebarWatchList from './SidebarWatchList.vue'
 import { latestVersion, updateAvailable } from '../updateCheck'
 import { visibleAgents } from '../settings'
 import { agentLabel } from '../agentMeta'
+import type { WatchedSession } from '../sessionWatch'
 import { activeHostId, activeHost, hosts } from '../hostState'
 
 type ProjState = 'pinned' | 'sunk'
@@ -32,6 +34,7 @@ const emit = defineEmits<{
   (e: 'reorder-projects', dirNames: string[]): void
   (e: 'switch-host', id: string | null): void
   (e: 'open-hosts'): void
+  (e: 'open-watch-session', item: WatchedSession): void
 }>()
 
 const agentName = computed(() => agentLabel(props.agent))
@@ -639,6 +642,8 @@ defineExpose({ exitSelect })
         {{ t('sidebar.noSessions', { agent: agentName }) }}
       </div>
     </div>
+
+    <SidebarWatchList @open="(item) => emit('open-watch-session', item)" />
 
     <div class="sidebar-footer">
       <button

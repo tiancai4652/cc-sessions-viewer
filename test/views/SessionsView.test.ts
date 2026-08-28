@@ -437,22 +437,22 @@ describe('SessionsView', () => {
         },
       })
       expect(wrapper.find('.title-rename-ic').exists()).toBe(true)
-      // 只剩 在文件管理器中显示 / 导出 / 置顶 / 沉底 / 删除
-      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(5)
+      // 关注 / 在文件管理器中显示 / 导出 / 置顶 / 沉底 / 删除
+      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(6)
     })
 
     it('keeps every card action when the directory exists', () => {
       const wrapper = factory()
       expect(wrapper.find('.title-rename-ic').exists()).toBe(true)
-      // chat(claude) / resume / reveal / export / pin / sink / delete
-      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(7)
+      // 关注 / chat(claude) / resume / reveal / export / pin / sink / delete
+      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(8)
     })
 
     it('keeps history actions but hides Open Chat for Grok Build sessions', () => {
       const wrapper = factory([session()], { agent: 'grok' })
       expect(wrapper.find('.title-rename-ic').exists()).toBe(true)
-      // resume / reveal / export / pin / sink / delete；不含 GUI Open Chat。
-      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(6)
+      // 关注 / resume / reveal / export / pin / sink / delete；不含 GUI Open Chat。
+      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(7)
     })
   })
 

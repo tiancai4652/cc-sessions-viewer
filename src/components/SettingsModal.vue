@@ -257,6 +257,11 @@ const turnHookAgents = computed(() => {
       label: 'Pi',
       events: ['before_agent_start', 'agent_start', 'agent_end', 'agent_settled'],
     },
+    {
+      id: 'opencode' as const,
+      label: 'OpenCode',
+      events: ['session.status', 'session.idle', 'session.error', 'permission.updated'],
+    },
   ]
   return definitions.map((definition) => {
     const status = turnHookStatus.value?.[definition.id]

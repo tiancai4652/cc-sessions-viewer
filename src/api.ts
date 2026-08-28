@@ -316,6 +316,7 @@ export type TurnHookInstallResult = {
   kimiConfigPath: string
   piExtensionPath: string
   piSettingsPath: string
+  opencodePluginPath: string
 }
 
 export type TurnHookEventStatus = {
@@ -347,6 +348,7 @@ export type TurnHookStatus = {
   grok: TurnHookAgentStatus
   kimicode: TurnHookAgentStatus
   pi: TurnHookAgentStatus
+  opencode: TurnHookAgentStatus
 }
 
 export const installTurnHooks = () => invoke<TurnHookInstallResult>('install_turn_hooks')

@@ -9724,3 +9724,149 @@ body.is-tab-reordering * {
 .git-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; flex: 1; color: var(--text-mute); font-size: 14px; gap: 6px; }
 .git-empty p { margin: 0; }
 .git-empty-hint { font-size: 12px; opacity: 0.7; }
+
+/* Session watch — status badge + sidebar list */
+.watch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--surface) 82%, var(--text) 6%);
+  color: var(--text-dim);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
+}
+.watch-badge-label { overflow: hidden; text-overflow: ellipsis; }
+.watch-badge--working {
+  color: var(--status-running);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-running) 35%, transparent);
+}
+.watch-badge--done {
+  color: var(--status-done);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-done) 35%, transparent);
+}
+.watch-badge--blocked {
+  color: var(--status-blocked);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-blocked) 35%, transparent);
+}
+.watch-badge--failed {
+  color: var(--status-error);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 35%, transparent);
+}
+.watch-badge--idle,
+.watch-badge--unknown {
+  color: var(--text-mute);
+}
+.watch-badge-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  width: 14px;
+  flex-shrink: 0;
+}
+.watch-badge-dots i {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.45;
+  animation: watch-dot-pulse 1.1s ease-in-out infinite;
+}
+.watch-badge-dots i:nth-child(2) { animation-delay: 0.15s; }
+.watch-badge-dots i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes watch-dot-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1); }
+}
+.sidebar-watch {
+  border-top: 1px solid var(--border);
+  padding: 8px 10px 4px;
+}
+.sidebar-watch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.sidebar-watch-head:hover { color: var(--text); }
+.sidebar-watch-chevron { transition: transform 0.12s ease; }
+.sidebar-watch-chevron.collapsed { transform: rotate(-90deg); }
+.sidebar-watch-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sidebar-watch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px;
+  border-radius: 6px;
+}
+.sidebar-watch-row:hover { background: var(--surface-hover); }
+.sidebar-watch-open {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.sidebar-watch-open:hover { color: var(--accent); }
+.sidebar-watch-rename-btn,
+.sidebar-watch-unwatch-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  flex-shrink: 0;
+  opacity: 0;
+}
+.sidebar-watch-row:hover .sidebar-watch-rename-btn,
+.sidebar-watch-row:focus-within .sidebar-watch-rename-btn,
+.sidebar-watch-row:hover .sidebar-watch-unwatch-btn,
+.sidebar-watch-row:focus-within .sidebar-watch-unwatch-btn { opacity: 1; }
+.sidebar-watch-rename-btn svg,
+.sidebar-watch-unwatch-btn svg { width: 13px; height: 13px; }
+.sidebar-watch-unwatch-btn:hover { color: var(--status-error); }
+.sidebar-watch-rename {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.sidebar-watch-rename:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.session-watch-btn.active { color: #eab308; }
+

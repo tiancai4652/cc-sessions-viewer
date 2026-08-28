@@ -57,6 +57,7 @@ import { recordRecent } from './recents'
 import { recordExport, type ExportRecord } from './exportHistory'
 import { globalSearchOpen, openGlobalSearch } from './globalSearch'
 import { runBackgroundCheck } from './updateCheck'
+import { installSessionWatchListeners, type WatchedSession } from './sessionWatch'
 import { refreshTurnHookStatus } from './turnHookStatus'
 import {
   acknowledgeDesktopPetTask,
@@ -2249,6 +2250,76 @@ async function openHistorySession(rec: ExportRecord) {
   }
 }
 
+// 点开侧栏「关注」列表里的一条：与「列表 resume」同一入口 openOrFocusTui，内部按
+// sessionPath 去重 —— 同会话已有终端就 focus 过去，绝不新开（也避免撞后端独占锁）。
+// 关注项跨 agent / 跨主机（local 或远程 host），因此先切 host + agent + 项目。
+async function openWatchSession(item: WatchedSession) {
+  setActiveTui(null)
+  openTrashItem.value = null
+
+  // 关注项可能来自远程主机 —— 先切到目标 host。
+  if (activeHostId.value !== item.hostId) {
+    const err = await setActiveHost(item.hostId)
+    if (err && item.hostId !== null) {
+      notify(t('host.error.connect', { err }), true)
+      return
+    }
+  }
+  if (agent.value !== item.agent) {
+    rememberActiveNav()
+    lastDirByAgent.set(agentHostKey(agent.value), activeDir.value)
+    agent.value = item.agent
+  }
+  showExportHistory.value = false
+  showTrash.value = false
+  showStats.value = false
+  showPricing.value = false
+  sessionStatsTarget.value = null
+  activeDir.value = null
+  setActiveViewTab(null)
+  sessions.value = []
+  sessionTotal.value = 0
+
+  let projectKey = item.projectKey || ''
+  let cwd = ''
+  try {
+    const listed = await api.listProjects(item.agent, sessionListOptions())
+    projects.value = listed
+    const norm = (s: string) => s.replace(/\\/g, '/').replace(/\/+$/, '')
+    const byKey = projectKey ? listed.find((p) => p.dirName === projectKey) : undefined
+    const byPath = listed.find((p) => norm(p.displayPath) === norm(item.path))
+    const project = byKey ?? byPath
+    if (byKey && !byPath) {
+      // projectKey 已存在但 displayPath 对不上（例如 Claude 编码目录名）→ 用展示路径补全 cwd。
+      projectKey = byKey.dirName
+      cwd = byKey.displayPath
+    } else if (project) {
+      projectKey = project.dirName
+      cwd = project.displayPath
+    }
+  } catch {
+    // 项目列表暂时不可用也可按原始路径打开；稍后可刷新。
+  }
+  activeDir.value = projectKey || null
+  // App 的 watch 是异步 flush；同步推进 panes 投影，确保后续操作落在当前布局。
+  panesAgent.value = item.agent
+  panesProject.value = activeDir.value
+  if (!cwd) cwd = activeProject.value?.displayPath ?? ''
+
+  try {
+    await openOrFocusTui({
+      agent: item.agent,
+      projectKey: activeProject.value?.dirName ?? activeDir.value ?? '',
+      sessionId: item.sessionId || item.id,
+      sessionPath: item.path,
+      title: item.title || shortName(item.path),
+      cwd,
+    })
+  } catch (e) {
+    notify(`${e}`, true)
+  }
+}
+
 // 会话统计入口：从 ChatTopbar 的统计按钮触发，跳到独立统计页面。
 // 走和全局统计一样的 SSE 推送通道，主聊天页面保持轻量 —— 后端 scope 拼成
 // `session:<agent>:<path>`，由 stats::stream::run_session_scope 单独处理。
@@ -4258,6 +4329,8 @@ let menuUnlisten: UnlistenFn | null = null
 // path 兜底校验：用户在 emit 飞过来的极短窗口里切换了会话 / 关掉了详情页，
 // 我们只接当前 openSession.path 一致的事件，避免把 A 会话的尾段塞到 B 里。
 let liveUnlisteners: UnlistenFn[] = []
+let sessionWatchTeardown: (() => void) | null = null
+let sessionWatchMounted = false
 
 type TerminalTurnEvent = {
   agent: Agent
@@ -4464,10 +4537,15 @@ async function openDesktopPetSession(target: DesktopPetSessionTarget) {
 }
 
 onMounted(() => {
+  sessionWatchMounted = true
   installWindowClosePrompt()
   installBeforeQuitSave()
   installLiveTailListeners()
   installTerminalTurnListeners()
+  void installSessionWatchListeners().then((teardown) => {
+    if (sessionWatchMounted) sessionWatchTeardown = teardown
+    else teardown()
+  })
   void refreshTurnHookStatus()
   void restoreDesktopPetWindow().catch((error) => {
     console.warn('[desktop-pet] failed to restore window:', error)
@@ -4475,6 +4553,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  sessionWatchMounted = false
   windowCloseUnlisten?.()
   windowCloseUnlisten = null
   beforeQuitUnlisten?.()
@@ -4487,6 +4566,8 @@ onUnmounted(() => {
   toastTimer = undefined
   liveUnlisteners.forEach((u) => u())
   liveUnlisteners = []
+  sessionWatchTeardown?.()
+  sessionWatchTeardown = null
   // 清理所有 view tab 的定时器
   for (const vt of viewTabs.value) {
     window.clearTimeout(vt.liveFadeTimer)
@@ -4695,6 +4776,7 @@ provide<PaneActions>(PaneActionsKey, {
       @reorder-projects="setProjectOrder"
       @switch-host="switchHost"
       @open-hosts="showHosts = true"
+      @open-watch-session="openWatchSession"
       ref="sidebarRef"
     />
     <div
