@@ -28,7 +28,7 @@ jobs:
       - name: Build Tauri app (no updater signing)
         uses: tauri-apps/tauri-action@v0
         env:
-          TAURI_CONFIG: '{"bundle":{"createUpdaterArtifacts":false}}'
+          TAURI_CONFIG: '{"bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"active":false}}}'
 
       - name: Upload Windows bundles
         uses: actions/upload-artifact@v4
