@@ -48,7 +48,8 @@ impl AgentCommand {
         &self.program
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    /// macOS/Linux 用 `sh -lc` 执行远程命令时需要拼成 POSIX shell 字符串。
+    /// Windows 本地编译远程连接 POSIX 主机时也需要。
     pub fn to_posix_shell(&self) -> String {
         let mut parts =
             Vec::with_capacity(1 + self.args.len() + usize::from(!self.extra_args.is_empty()));
@@ -82,7 +83,7 @@ impl AgentCommand {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
