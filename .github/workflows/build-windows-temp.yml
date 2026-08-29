@@ -25,10 +25,22 @@ jobs:
 
       - run: npm ci
 
+      - name: Disable updater for test build
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('fs');
+            const p = 'src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            cfg.bundle.createUpdaterArtifacts = false;
+            cfg.plugins.updater.active = false;
+            delete cfg.plugins.updater.pubkey;
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
+          "
+          cat src-tauri/tauri.conf.json
+
       - name: Build Tauri app (no updater signing)
         uses: tauri-apps/tauri-action@v0
-        env:
-          TAURI_CONFIG: '{"bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"active":false}}}'
 
       - name: Upload Windows bundles
         uses: actions/upload-artifact@v4
