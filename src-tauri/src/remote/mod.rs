@@ -568,14 +568,44 @@ pub fn remote_search(
         let db = opencode_db_expr(win);
         let q = query.to_lowercase();
         let pk = project_key.unwrap_or("");
+        // 与 list_sessions 同一收养语义：伪项目按目录过滤 global 会话；
+        // 真实项目并入同目录的 global 会话（查不到 project 行则只按 project_id）。
+        let gid = crate::agents::opencode::GLOBAL_PROJECT_ID;
+        let scope = if let Some(dir) = crate::agents::opencode::global_dir_of(pk) {
+            format!(
+                "(s.project_id = {pk} OR (s.project_id = '{gid}' AND s.directory = {dir}))",
+                pk = sql_str(pk),
+                gid = sql_str(gid),
+                dir = sql_str(dir),
+            )
+        } else {
+            let wt = conn
+                .sqlite(
+                    db,
+                    &format!("SELECT worktree FROM project WHERE id = {}", sql_str(pk)),
+                )?
+                .first()
+                .and_then(|r| row_str(r, "worktree").map(str::to_string))
+                .unwrap_or_default();
+            if wt.is_empty() {
+                format!("s.project_id = {}", sql_str(pk))
+            } else {
+                format!(
+                    "(s.project_id = {pk} OR (s.project_id = '{gid}' AND s.directory = {wt}))",
+                    pk = sql_str(pk),
+                    gid = sql_str(gid),
+                    wt = sql_str(&wt),
+                )
+            }
+        };
         let sql = format!(
             "SELECT {cols} FROM session s \
              WHERE s.parent_id IS NULL \
-               AND s.project_id = {pk} \
+               AND {scope} \
                AND instr(lower(s.title || ' ' || s.slug), {q}) > 0 \
              ORDER BY s.time_updated DESC LIMIT 200",
             cols = crate::agents::opencode::SESSION_COLS,
-            pk = sql_str(pk),
+            scope = scope,
             q = sql_str(&q),
         );
         let rows = conn.sqlite(db, &sql)?;
@@ -980,6 +1010,145 @@ pub fn remote_read_text_file(
         truncated: size > max_bytes as u64,
         binary,
     })
+}
+
+// ---- 远程文件管理（文件浏览器：新建 / 保存 / 软删） ----
+
+fn remote_path_exists(conn: &ssh::SshClient, path: &str) -> Result<bool, String> {
+    let out = if is_win(conn) {
+        conn.run(&format!("if (Test-Path -LiteralPath {}) {{ 'EXISTS' }}", powershell_quote(path)))?
+    } else {
+        conn.run(&format!("test -e {} && echo EXISTS", posix_quote(path)))?
+    };
+    Ok(out.trim() == "EXISTS")
+}
+
+fn remote_parent_exists(conn: &ssh::SshClient, path: &str) -> Result<bool, String> {
+    let normalized = path.replace('\\', "/");
+    let parent = normalized.rsplit('/').skip(1).next().unwrap_or("");
+    if parent.is_empty() {
+        return Ok(false);
+    }
+    let out = if is_win(conn) {
+        conn.run(&format!(
+            "if (Test-Path -LiteralPath {} -PathType Container) {{ 'YES' }}",
+            powershell_quote(parent)
+        ))?
+    } else {
+        conn.run(&format!("test -d {} && echo YES", posix_quote(parent)))?
+    };
+    Ok(out.trim() == "YES")
+}
+
+/// 远程新建空文件 / 目录。父目录必须存在；目标已存在则报错（不覆盖）。
+pub fn remote_file_create(host_id: &str, path: &str, is_dir: bool) -> Result<(), String> {
+    let conn = connected_client(host_id)?;
+    if remote_path_exists(&conn, path)? {
+        return Err("目标已存在".to_string());
+    }
+    if !remote_parent_exists(&conn, path)? {
+        return Err("父目录不存在".to_string());
+    }
+    if is_win(&conn) {
+        let cmd = if is_dir {
+            format!("New-Item -ItemType Directory -Path {} | Out-Null", powershell_quote(path))
+        } else {
+            format!("New-Item -ItemType File -Path {} | Out-Null", powershell_quote(path))
+        };
+        conn.run_ok(&cmd)?;
+    } else {
+        let cmd = if is_dir {
+            format!("mkdir {}", posix_quote(path))
+        } else {
+            format!("touch {}", posix_quote(path))
+        };
+        conn.run_ok(&cmd)?;
+    }
+    Ok(())
+}
+
+/// 远程写文本文件（覆盖）。内容经 base64 传输，避免引号 / 换行 / shell 元字符问题。
+/// 先写临时文件再原子 `mv`，失败不会留下半个残缺文件。
+pub fn remote_write_text_file(host_id: &str, path: &str, content: &str) -> Result<(), String> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    let conn = connected_client(host_id)?;
+    if is_win(&conn) {
+        let exists_dir = conn.run(&format!(
+            "if (Test-Path -LiteralPath {} -PathType Container) {{ 'DIR' }}",
+            powershell_quote(path)
+        ))?;
+        if exists_dir.trim() == "DIR" {
+            return Err("目标是一个目录".to_string());
+        }
+        let b64 = B64.encode(content.as_bytes());
+        conn.run_ok(&format!(
+            "[System.IO.File]::WriteAllBytes({}, [System.Convert]::FromBase64String('{}'))",
+            powershell_quote(path),
+            b64
+        ))?;
+        return Ok(());
+    }
+    // POSIX（Linux / macOS）统一用 `sh -lc`，base64 解码兼容 GNU(-d) 与 BSD(-D)。
+    let b64 = B64.encode(content.as_bytes());
+    let tmp = format!("{path}.ccsv-tmp-{}", std::process::id());
+    let cmd = format!(
+        "printf %s '{}' | {{ base64 -d 2>/dev/null || base64 -D; }} > {} && mv {} {}",
+        b64,
+        posix_quote(&tmp),
+        posix_quote(&tmp),
+        posix_quote(path)
+    );
+    if let Err(e) = conn.run_ok(&cmd) {
+        let _ = conn.run_ok(&format!("rm -f {}", posix_quote(&tmp)));
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 远程软删：把任意文件 / 目录 `mv` 进远端共享回收站 `~/.claude/.session-viewer-trash/`
+/// （Windows：`$env:USERPROFILE\.claude\.session-viewer-trash`）。时间戳前缀避免同名
+/// 不同源的文件互相覆盖。App 回收站列表只扫 `*.jsonl` / `*.meta`，普通文件不会混入。
+pub fn remote_file_soft_delete(host_id: &str, path: &str) -> Result<(), String> {
+    use crate::util::now_millis;
+    let conn = connected_client(host_id)?;
+    if !remote_path_exists(&conn, path)? {
+        return Err("文件不存在".to_string());
+    }
+    let win = is_win(&conn);
+    let trash_dir = if win {
+        "$env:USERPROFILE\\.claude\\.session-viewer-trash"
+    } else {
+        "$HOME/.claude/.session-viewer-trash"
+    };
+    let norm = path.replace('\\', "/");
+    let base = norm.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("item");
+    let ts = now_millis();
+    if win {
+        // PowerShell 命令参数位置不支持隐式拼接，用括号包住表达式强制 expression mode：
+        //   ("$env:USERPROFILE\.claude\.session-viewer-trash/1234567890-" + 'base')
+        let target = format!(
+            "(\"{trash_dir}/{ts}-\" + {})",
+            powershell_quote(base)
+        );
+        conn.run_ok(&format!(
+            "New-Item -ItemType Directory -Force -Path \"{trash_dir}\" | Out-Null; \
+             Move-Item -Force -LiteralPath {} {target} 2>$null",
+            powershell_quote(path),
+        ))?;
+    } else {
+        // POSIX shell 隐式拼接：双引号段展开 `$HOME`，单引号段保护基名：
+        //   "$HOME/.claude/.session-viewer-trash/"1234567890-'base'
+        let target = format!(
+            "\"{trash_dir}/\"{ts}-{}",
+            posix_quote(base)
+        );
+        conn.run_ok(&format!(
+            "mkdir -p \"{trash_dir}\" && mv {} {target}",
+            posix_quote(path),
+        ))?;
+    }
+    Ok(())
 }
 
 /// 远程目录下的 JSONL 会话统计（count, last_mtime_ms）。书签目录用。

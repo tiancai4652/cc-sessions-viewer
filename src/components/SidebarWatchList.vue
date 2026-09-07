@@ -8,6 +8,7 @@ import {
   renameWatchTitle,
   watchedSessions,
   watchRuntime,
+  watchItemIsCurrent,
   type WatchedSession,
 } from '../sessionWatch'
 import WatchStatusBadge from './WatchStatusBadge.vue'
@@ -96,7 +97,7 @@ function openItem(item: WatchedSession) {
         v-for="item in items"
         :key="item.id"
         class="sidebar-watch-row"
-        :class="{ renaming: editingId === item.id }"
+        :class="{ renaming: editingId === item.id, current: watchItemIsCurrent(item) }"
       >
         <template v-if="editingId === item.id">
           <input
@@ -119,6 +120,9 @@ function openItem(item: WatchedSession) {
           >
             {{ shortName(item.title || item.path) }}
           </button>
+          <span v-if="watchItemIsCurrent(item)" class="sidebar-watch-current">
+            {{ t('watch.viewing') }}
+          </span>
           <button
             type="button"
             class="icon-btn sidebar-watch-rename-btn"

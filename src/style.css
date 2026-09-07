@@ -9851,6 +9851,22 @@ body.is-tab-reordering * {
 .sidebar-watch-row:focus-within .sidebar-watch-rename-btn,
 .sidebar-watch-row:hover .sidebar-watch-unwatch-btn,
 .sidebar-watch-row:focus-within .sidebar-watch-unwatch-btn { opacity: 1; }
+.sidebar-watch-row.current {
+  background: var(--surface-active, var(--surface-hover));
+}
+.sidebar-watch-row.current .sidebar-watch-open { color: var(--text); font-weight: 600; }
+.sidebar-watch-current {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
 .sidebar-watch-rename-btn svg,
 .sidebar-watch-unwatch-btn svg { width: 13px; height: 13px; }
 .sidebar-watch-unwatch-btn:hover { color: var(--status-error); }

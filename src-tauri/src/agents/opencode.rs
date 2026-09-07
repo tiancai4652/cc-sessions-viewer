@@ -50,6 +50,20 @@ pub struct OpencodeSource;
 
 const VPATH_PREFIX: &str = "opencode://";
 
+/// opencode 的"全局"项目：只为 git 仓库建 project 行，非 git 目录启动的会话
+/// 全部挂在 id=`global`（worktree="/"）的项目下，真实 cwd 只记录在
+/// `session.directory`。若不拆分，这些目录在侧栏永远不出现（本机/远程新开
+/// 文件夹 + 终端 AI 是最常见触发场景）。
+pub(crate) const GLOBAL_PROJECT_ID: &str = "global";
+
+/// 按目录拆分 `global` 会话的伪项目 key 前缀（dirName = `global:<目录>`）。
+pub(crate) const GLOBAL_DIR_PREFIX: &str = "global:";
+
+/// `global:<dir>` → `dir`。
+pub(crate) fn global_dir_of(project_key: &str) -> Option<&str> {
+    project_key.strip_prefix(GLOBAL_DIR_PREFIX)
+}
+
 // ── 路径 / 连接 ──
 
 fn data_dir() -> PathBuf {
@@ -124,8 +138,13 @@ pub(crate) const SESSION_COLS: &str = "s.id AS id, s.slug AS slug, s.title AS ti
      (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id AND json_extract(m.data, '$.role') = 'user') AS message_count, \
      (SELECT COALESCE(SUM(LENGTH(p2.data)), 0) FROM part p2 WHERE p2.session_id = s.id) AS size";
 
-/// list_projects 的远程/本地共用 SQL（无参数）。
-pub(crate) const LIST_PROJECTS_SQL: &str = "SELECT p.id, p.worktree, COUNT(s.id), COALESCE(MAX(s.time_updated), p.time_updated) \
+/// list_projects 的远程/本地共用 SQL（无参数；`(1 OR` 由远程按需替换归档开关）。
+/// 计数含"收养"的 global 同目录会话（与 list_sessions 的 total 口径一致）。
+pub(crate) const LIST_PROJECTS_SQL: &str = "SELECT p.id AS id, p.worktree AS worktree, \
+     COUNT(s.id) + (SELECT COUNT(*) FROM session g \
+        WHERE g.project_id = 'global' AND g.directory = p.worktree \
+          AND g.parent_id IS NULL AND (1 OR g.time_archived IS NULL)) AS session_count, \
+     COALESCE(MAX(s.time_updated), p.time_updated) AS last_modified \
      FROM project p \
      LEFT JOIN session s \
        ON s.project_id = p.id \
@@ -1112,23 +1131,15 @@ fn list_projects_impl(
     include_archived: bool,
 ) -> Result<Vec<ProjectInfo>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT p.id, p.worktree, COUNT(s.id), COALESCE(MAX(s.time_updated), p.time_updated) \
-             FROM project p \
-             LEFT JOIN session s \
-               ON s.project_id = p.id \
-              AND s.parent_id IS NULL \
-              AND (?1 OR s.time_archived IS NULL) \
-             GROUP BY p.id",
-        )
+        .prepare(&LIST_PROJECTS_SQL.replace("(1 OR", &format!("({} OR", include_archived as i64)))
         .map_err(db_err)?;
     let rows = stmt
-        .query_map(params![include_archived], |r| {
+        .query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
+                r.get::<_, String>("id")?,
+                r.get::<_, String>("worktree")?,
+                r.get::<_, i64>("session_count")?,
+                r.get::<_, i64>("last_modified")?,
             ))
         })
         .map_err(db_err)?;
@@ -1137,6 +1148,11 @@ fn list_projects_impl(
         let (id, worktree, count, last) = row.map_err(db_err)?;
         // 没有可见会话的项目不进侧栏（归档开关切开后自然回来）
         if count == 0 {
+            continue;
+        }
+        // `global` 是 opencode 的"未归类"大杂烩（worktree="/" 无意义），
+        // 其会话由 append_global_dir_projects 按 directory 拆分展示，整行隐藏。
+        if id == GLOBAL_PROJECT_ID {
             continue;
         }
         out.push(ProjectInfo {
@@ -1150,8 +1166,100 @@ fn list_projects_impl(
             worktree_name: None,
         });
     }
+    append_global_dir_projects(conn, &mut out, include_archived)?;
     out.sort_by_key(|p| std::cmp::Reverse(p.last_modified));
     Ok(out)
+}
+
+/// 把 `global` 项目（worktree="/"）的会话按 `directory` 拆成伪项目。
+/// 目录已被真实 project 占用的跳过 —— 那些会话由 list_sessions/stats 的
+/// "收养"语义并入真实项目，避免同路径双条目。
+fn append_global_dir_projects(
+    conn: &Connection,
+    out: &mut Vec<ProjectInfo>,
+    include_archived: bool,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.directory, COUNT(s.id), MAX(s.time_updated) FROM session s \
+             WHERE s.project_id = ?1 AND s.parent_id IS NULL \
+               AND (?2 OR s.time_archived IS NULL) \
+             GROUP BY s.directory",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![GLOBAL_PROJECT_ID, include_archived], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
+    let claimed: std::collections::HashSet<&str> = out
+        .iter()
+        .map(|p| p.display_path.as_str())
+        .collect();
+    let mut extra = Vec::new();
+    for row in rows {
+        let (dir, count, last) = row.map_err(db_err)?;
+        if count == 0 {
+            continue;
+        }
+        let display = if dir.is_empty() {
+            "(unknown directory)".to_string()
+        } else {
+            dir.clone()
+        };
+        if claimed.contains(display.as_str()) {
+            continue;
+        }
+        extra.push(ProjectInfo {
+            dir_name: format!("{GLOBAL_DIR_PREFIX}{dir}"),
+            display_path: display,
+            session_count: count.max(0) as usize,
+            last_modified: last.max(0) as u64,
+            exists: !dir.is_empty() && Path::new(&dir).is_dir(),
+            bookmarked: false,
+            parent_dir_name: None,
+            worktree_name: None,
+        });
+    }
+    out.append(&mut extra);
+    Ok(())
+}
+
+/// 真实项目可能"收养"曾挂在 `global` 下、directory 与其 worktree 相同的会话
+/// （例如目录后来 git init，opencode 才建 project 行）。
+/// 返回 `Some(dir)` 表示收养该目录；None 表示不收养（worktree 为空 /
+/// 非真实项目），NULL 与任何 `s.directory` 比较恒假，查询天然安全。
+fn adopted_global_dir(conn: &Connection, project_key: &str) -> Option<String> {
+    let worktree: String = conn
+        .query_row(
+            "SELECT worktree FROM project WHERE id = ?1",
+            params![project_key],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    if worktree.is_empty() {
+        None
+    } else {
+        Some(worktree)
+    }
+}
+
+/// list_sessions/stats 的统一 WHERE：真实项目 `?1` 直接命中 + 收养 `?2/?3`；
+/// 伪项目 `global:<dir>` 作为 `?1` 永不命中任何 project_id，由 `?2/?3` 按目录过滤。
+fn session_scope_sql() -> String {
+    "(s.project_id = ?1 OR (s.project_id = ?2 AND s.directory = ?3))".to_string()
+}
+
+/// `?3` 占位的目录过滤值：伪项目 key → key 里的目录；真实项目 → 收养的 worktree。
+fn scope_dir_of(conn: &Connection, project_key: &str) -> Option<String> {
+    if let Some(dir) = global_dir_of(project_key) {
+        return Some(dir.to_string());
+    }
+    adopted_global_dir(conn, project_key)
 }
 
 fn list_sessions_impl(
@@ -1161,11 +1269,18 @@ fn list_sessions_impl(
     limit: usize,
     include_archived: bool,
 ) -> Result<SessionPage, String> {
+    // 统一查询形态（session_scope_sql）：伪项目 `global:<dir>` 作为 `?1` 永不
+    // 命中任何 project_id，由 `?2/?3` 按目录过滤；真实项目 `?1` 直接命中并
+    // "收养"同目录的 global 会话。
+    let scope_dir = scope_dir_of(conn, project_key);
     let total: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM session s \
-             WHERE s.project_id = ?1 AND s.parent_id IS NULL AND (?2 OR s.time_archived IS NULL)",
-            params![project_key, include_archived],
+            &format!(
+                "SELECT COUNT(*) FROM session s WHERE {} \
+                 AND s.parent_id IS NULL AND (?4 OR s.time_archived IS NULL)",
+                session_scope_sql()
+            ),
+            params![project_key, GLOBAL_PROJECT_ID, scope_dir, include_archived],
             |r| r.get(0),
         )
         .map_err(db_err)?;
@@ -1173,14 +1288,22 @@ fn list_sessions_impl(
     let offset_i = i64::try_from(offset).unwrap_or(i64::MAX);
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {SESSION_COLS} FROM session s \
-             WHERE s.project_id = ?1 AND s.parent_id IS NULL AND (?2 OR s.time_archived IS NULL) \
-             ORDER BY s.time_updated DESC LIMIT ?3 OFFSET ?4"
+            "SELECT {SESSION_COLS} FROM session s WHERE {} \
+             AND s.parent_id IS NULL AND (?4 OR s.time_archived IS NULL) \
+             ORDER BY s.time_updated DESC LIMIT ?5 OFFSET ?6",
+            session_scope_sql()
         ))
         .map_err(db_err)?;
     let rows = stmt
         .query_map(
-            params![project_key, include_archived, limit_i, offset_i],
+            params![
+                project_key,
+                GLOBAL_PROJECT_ID,
+                scope_dir,
+                include_archived,
+                limit_i,
+                offset_i
+            ],
             row_to_meta,
         )
         .map_err(db_err)?;
@@ -1195,15 +1318,17 @@ fn list_sessions_impl(
 }
 
 /// 统计口径的会话发现：**不过滤** parent / 归档 —— 子 agent 会话和归档会话都是
-/// 实打实的 API 花费。
+/// 实打实的 API 花费。伪项目与"收养"语义与 list_sessions_impl 一致（同一查询形态）。
 fn stats_sessions_impl(conn: &Connection, project_key: &str) -> Result<Vec<SessionMeta>, String> {
+    let scope_dir = scope_dir_of(conn, project_key);
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {SESSION_COLS} FROM session s WHERE s.project_id = ?1 ORDER BY s.time_updated DESC"
+            "SELECT {SESSION_COLS} FROM session s WHERE {} ORDER BY s.time_updated DESC",
+            session_scope_sql()
         ))
         .map_err(db_err)?;
     let rows = stmt
-        .query_map(params![project_key], row_to_meta)
+        .query_map(params![project_key, GLOBAL_PROJECT_ID, scope_dir], row_to_meta)
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
@@ -1762,6 +1887,128 @@ mod tests {
 
         let with_archived = list_projects_impl(&conn, true).unwrap();
         assert_eq!(with_archived[0].session_count, 2);
+    }
+
+    /// 非 git 目录的会话全挂在 `global` 项目（worktree="/"）下 —— 必须按
+    /// directory 拆成伪项目，且 `global` 整行隐藏（用户报的 bug：新开文件夹
+    /// + 终端 AI 后列表无条目、无法关注）。
+    #[test]
+    fn global_sessions_split_into_directory_pseudo_projects() {
+        let conn = test_db();
+        seed_basic_session(&conn);
+        conn.execute(
+            "INSERT INTO project (id, worktree, time_updated) VALUES ('global', '/', 100)",
+            [],
+        )
+        .unwrap();
+        let seed = |id: &str, dir: &str, updated: i64, parent: Option<&str>, archived: Option<i64>| {
+            conn.execute(
+                "INSERT INTO session (id, project_id, parent_id, slug, directory, time_created, time_updated, time_archived)
+                 VALUES (?1, 'global', ?2, 's', ?3, 1000, ?4, ?5)",
+                params![id, parent, dir, updated, archived],
+            )
+            .unwrap();
+        };
+        seed("ses_g1", "/Users/x/vedio-txt", 3000, None, None);
+        seed("ses_g2", "/Users/x/vedio-txt", 3100, None, None);
+        seed("ses_g3", "/Users/y/other", 3200, None, None);
+        // 子会话 / 归档会话 / 空 directory 各自的口径
+        seed("ses_gchild", "/Users/x/vedio-txt", 3300, Some("ses_g1"), None);
+        seed("ses_garch", "/Users/y/other", 3400, None, Some(3500));
+        seed("ses_gnone", "", 3600, None, None);
+
+        let projects = list_projects_impl(&conn, false).unwrap();
+        assert!(
+            !projects.iter().any(|p| p.dir_name == "global"),
+            "global 大杂烩行必须隐藏"
+        );
+        let vedio = projects
+            .iter()
+            .find(|p| p.dir_name == "global:/Users/x/vedio-txt")
+            .expect("新目录伪项目必须出现");
+        assert_eq!(vedio.session_count, 2);
+        assert_eq!(vedio.display_path, "/Users/x/vedio-txt");
+        let other = projects
+            .iter()
+            .find(|p| p.dir_name == "global:/Users/y/other")
+            .expect("另一目录伪项目必须出现");
+        assert_eq!(other.session_count, 1);
+        let none = projects
+            .iter()
+            .find(|p| p.dir_name == "global:")
+            .expect("空 directory 会话也要有归宿");
+        assert_eq!(none.display_path, "(unknown directory)");
+
+        let with_archived = list_projects_impl(&conn, true).unwrap();
+        assert_eq!(
+            with_archived
+                .iter()
+                .find(|p| p.dir_name == "global:/Users/y/other")
+                .unwrap()
+                .session_count,
+            2
+        );
+    }
+
+    /// 真实项目"收养"同目录的 global 会话（目录后来 git init 的场景），
+    /// 伪项目不再重复出现，计数与 list_sessions 的 total 一致。
+    #[test]
+    fn real_project_adopts_global_sessions_with_same_directory() {
+        let conn = test_db();
+        seed_basic_session(&conn);
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, directory, time_created, time_updated)
+             VALUES ('ses_g1', 'global', 'w', '/tmp/demo', 1000, 3000)",
+            [],
+        )
+        .unwrap();
+        // 不同目录的 global 会话不应被收养
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, directory, time_created, time_updated)
+             VALUES ('ses_g2', 'global', 'x', '/elsewhere', 1000, 3100)",
+            [],
+        )
+        .unwrap();
+
+        let projects = list_projects_impl(&conn, false).unwrap();
+        let proj1 = projects.iter().find(|p| p.dir_name == "proj1").unwrap();
+        assert_eq!(proj1.session_count, 2, "proj1 = 自身 + 收养的 global 同目录");
+        assert!(!projects.iter().any(|p| p.dir_name == "global:/tmp/demo"));
+        assert!(projects.iter().any(|p| p.dir_name == "global:/elsewhere"));
+
+        let page = list_sessions_impl(&conn, "proj1", 0, 10, false).unwrap();
+        assert_eq!(page.total, 2);
+        assert!(page.sessions.iter().any(|s| s.id == "ses_g1"));
+
+        let stats = stats_sessions_impl(&conn, "proj1").unwrap();
+        assert_eq!(stats.len(), 2);
+    }
+
+    /// 伪项目 key 的会话列表：按目录过滤、分页正确、路径仍是 opencode:// 虚拟路径。
+    #[test]
+    fn global_dir_key_lists_sessions() {
+        let conn = test_db();
+        seed_basic_session(&conn);
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, directory, time_created, time_updated)
+             VALUES ('ses_g1', 'global', 'w', '/Users/x/vedio-txt', 1000, 3000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session (id, project_id, parent_id, slug, directory, time_created, time_updated)
+             VALUES ('ses_gchild', 'global', 'ses_g1', 'c', '/Users/x/vedio-txt', 1000, 3100)",
+            [],
+        )
+        .unwrap();
+        let page = list_sessions_impl(&conn, "global:/Users/x/vedio-txt", 0, 10, false).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.sessions[0].id, "ses_g1");
+        assert_eq!(page.sessions[0].path, "opencode://ses_g1");
+        assert_eq!(page.sessions[0].cwd.as_deref(), Some("/Users/x/vedio-txt"));
+        // 伪 key 不应意外命中真实项目
+        let page = list_sessions_impl(&conn, "global:/tmp/demo", 0, 10, false).unwrap();
+        assert_eq!(page.total, 0);
     }
 
     #[test]

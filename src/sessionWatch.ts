@@ -46,6 +46,33 @@ export const MAX_WATCHED_SESSIONS = 20
 export const watchedSessions = ref<WatchedSession[]>(loadWatchedSessions())
 export const watchRuntime = ref<Record<string, WatchRuntime>>({})
 
+/** 当前正在查看/打开的会话上下文（host + agent + path）。App.vue 在视图 / TUI / 主机 /
+ *  agent 变化时更新；SidebarWatchList 据此高亮关注列表里正在查看的那一条。判定口径与
+ *  `openWatchSession`（host + agent + session 路径）一致。 */
+export interface WatchCurrentView {
+  agent: Agent
+  hostId: string | null
+  path: string | null
+  /** 无来源 transcript 的全新 GUI chat：只有 sessionId 可匹配。 */
+  sessionId?: string
+}
+
+export const currentViewing = ref<WatchCurrentView | null>(null)
+
+export function setCurrentViewing(view: WatchCurrentView | null) {
+  currentViewing.value = view
+}
+
+/** 关注项是否就是当前正在查看的那个会话（与 watchId 口径一致）。 */
+export function watchItemIsCurrent(item: WatchedSession): boolean {
+  const view = currentViewing.value
+  if (!view) return false
+  if (view.agent !== item.agent || view.hostId !== item.hostId) return false
+  if (view.path && sessionPathsEqual(view.path, item.path)) return true
+  if (view.sessionId && item.sessionId && view.sessionId === item.sessionId) return true
+  return false
+}
+
 let listenerTeardown: (() => void) | null = null
 
 type TaskSnapshot = {

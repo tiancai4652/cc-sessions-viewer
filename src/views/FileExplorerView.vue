@@ -7,7 +7,19 @@ import { renderAllMath } from '../mathRender'
 import { theme } from '../settings'
 import * as api from '../api'
 import type { FileTreeEntry } from '../types'
-import { IconFolder, IconFile, IconArrowUp, IconRefresh, IconClose } from '../components/icons'
+import {
+  IconFolder,
+  IconFile,
+  IconArrowUp,
+  IconRefresh,
+  IconClose,
+  IconCheck,
+  IconPencil,
+  IconTrash,
+  IconSplitV,
+  IconSplitH,
+} from '../components/icons'
+import ConfirmModal from '../modals/ConfirmModal.vue'
 import { t } from '../i18n'
 
 const props = defineProps<{ root: string }>()
@@ -34,6 +46,7 @@ const EXT_LANGS: Record<string, string> = {
 
 const MAX_ENTRIES = 500
 const MAX_PREVIEW_BYTES = 1 << 20
+const LAYOUT_KEY = 'fileExplorer.layout'
 
 const path = ref(props.root)
 const entries = ref<FileTreeEntry[] | null>(null)
@@ -53,6 +66,167 @@ const dirCache = new Map<string, FileTreeEntry[]>()
 /** 导航/预览代际：loadDir 与 openFile 都在 `await` 前自增并记住，返回后与当前代比对，
  *  过期结果直接丢弃 —— 防止快速连点目录/文件时慢的旧请求覆盖新结果（远程延迟下必现）。 */
 let navGen = 0
+
+// —— 布局：左右 / 上下（localStorage 持久化，默认左右）——
+const layout = ref<'row' | 'col'>(loadLayout())
+function loadLayout(): 'row' | 'col' {
+  try {
+    return localStorage.getItem(LAYOUT_KEY) === 'col' ? 'col' : 'row'
+  } catch {
+    return 'row'
+  }
+}
+function toggleLayout() {
+  layout.value = layout.value === 'row' ? 'col' : 'row'
+  try {
+    localStorage.setItem(LAYOUT_KEY, layout.value)
+  } catch {
+    /* 配额满 / 隐私模式：丢了只是下次回默认 */
+  }
+}
+
+// —— 新建文件 / 文件夹（行内小弹窗填名字）——
+const createDialog = ref<{ kind: 'file' | 'dir'; name: string; busy: boolean; err: string } | null>(null)
+const createInput = ref<HTMLInputElement | null>(null)
+
+function startCreate(kind: 'file' | 'dir') {
+  createDialog.value = { kind, name: '', busy: false, err: '' }
+  nextTick(() => {
+    createInput.value?.focus()
+  })
+}
+
+function cancelCreate() {
+  createDialog.value = null
+}
+
+function nameInvalid(name: string): boolean {
+  const trimmed = name.trim()
+  if (!trimmed) return true
+  if (trimmed === '.' || trimmed === '..') return true
+  return trimmed.includes('/') || trimmed.includes('\\')
+}
+
+async function confirmCreate() {
+  const dlg = createDialog.value
+  if (!dlg || dlg.busy) return
+  const name = dlg.name.trim()
+  if (nameInvalid(name)) {
+    dlg.err = t('fileExplorer.nameInvalid')
+    return
+  }
+  dlg.busy = true
+  dlg.err = ''
+  const full = joinPath(path.value, name)
+  try {
+    await api.fileCreate(full, dlg.kind === 'dir')
+    invalidateAll()
+    await loadDir(path.value)
+    if (dlg.kind === 'file') {
+      const fresh = entries.value?.find((e) => e.name === name)
+      if (fresh) selectedPath.value = full
+      await openFile(full)
+    }
+    createDialog.value = null
+  } catch (e) {
+    dlg.busy = false
+    dlg.err = String(e)
+  }
+}
+
+// —— 删除（软删进共享回收站）——
+const deleteTarget = ref<{ full: string; name: string; isDir: boolean; busy: boolean } | null>(null)
+
+function requestDelete(e: FileTreeEntry) {
+  deleteTarget.value = {
+    full: joinPath(path.value, e.name),
+    name: e.name,
+    isDir: e.isDir,
+    busy: false,
+  }
+}
+
+function cancelDelete() {
+  if (deleteTarget.value && !deleteTarget.value.busy) deleteTarget.value = null
+}
+
+async function confirmDelete() {
+  const target = deleteTarget.value
+  if (!target || target.busy) return
+  target.busy = true
+  try {
+    await api.fileDelete(target.full)
+    if (selectedPath.value === target.full) {
+      selectedPath.value = null
+      previewKind.value = null
+      previewText.value = ''
+      previewTruncated.value = false
+    }
+    invalidateAll()
+    await loadDir(path.value)
+    deleteTarget.value = null
+  } catch (e) {
+    target.busy = false
+    deleteTarget.value = null
+    notifyErr(String(e))
+  }
+}
+
+// —— 文本 / 代码编辑 ——
+const editMode = ref(false)
+const editDraft = ref('')
+const editSaving = ref(false)
+
+/** 当前预览文件是否允许编辑：仅限可读文本（code/text/markdown）且未被截断（截断文件
+ *  保存会丢后半内容，故禁用）；binary / image / error 一律不可编辑。 */
+const editable = computed(() =>
+  (previewKind.value === 'code' || previewKind.value === 'text' || previewKind.value === 'markdown')
+  && !!selectedPath.value
+  && !previewTruncated.value
+)
+
+function startEdit() {
+  if (!editable.value) return
+  editMode.value = true
+  editDraft.value = previewText.value
+  nextTick(() => {
+    const ta = editTextarea.value
+    if (ta) {
+      ta.focus()
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+    }
+  })
+}
+
+function cancelEdit() {
+  editMode.value = false
+  editDraft.value = ''
+}
+
+const editTextarea = ref<HTMLTextAreaElement | null>(null)
+
+async function saveEdit() {
+  if (!selectedPath.value || editSaving.value) return
+  editSaving.value = true
+  try {
+    await api.fileWriteText(selectedPath.value, editDraft.value)
+    editMode.value = false
+    // 重新从磁盘读一遍，让语言判定 / 截断标记 / 渲染都回到权威状态。
+    await openFile(selectedPath.value)
+  } catch (e) {
+    notifyErr(String(e))
+  } finally {
+    editSaving.value = false
+  }
+}
+
+const toast = ref('')
+let toastTimer = 0
+function notifyErr(message: string) {
+  toast.value = message
+  window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => { toast.value = '' }, 4000)
+}
 
 const isRoot = computed(() => {
   const p = path.value.replace(/\/+$/, '')
@@ -91,6 +265,11 @@ function joinPath(base: string, name: string): string {
   return base.endsWith('/') ? base + name : base + '/' + name
 }
 
+/** 目录缓存全清 —— 本目录的任何增删改都会让相关目录缓存失效。 */
+function invalidateAll() {
+  dirCache.clear()
+}
+
 async function loadDir(dir: string) {
   const gen = ++navGen
   loading.value = true
@@ -106,6 +285,7 @@ async function loadDir(dir: string) {
     selectedPath.value = null
     previewKind.value = null
     previewText.value = ''
+    editMode.value = false
   } catch (e) {
     if (gen !== navGen) return
     error.value = String(e)
@@ -128,7 +308,7 @@ function goUp() {
 }
 
 function refresh() {
-  dirCache.delete(path.value)
+  invalidateAll()
   void loadDir(path.value)
 }
 
@@ -155,6 +335,7 @@ async function openFile(full: string) {
       }
       previewText.value = ''
       previewTruncated.value = false
+      editMode.value = false
       return
     }
     previewText.value = res.content
@@ -168,6 +349,7 @@ async function openFile(full: string) {
     } else {
       previewKind.value = 'text'
     }
+    editMode.value = false
   } catch (e) {
     if (gen !== navGen) return
     previewKind.value = 'error'
@@ -237,18 +419,32 @@ watch(() => props.root, (newRoot) => {
         </template>
       </div>
       <div class="fe-actions">
+        <button class="fe-btn" :title="t('fileExplorer.newFile')" @click="startCreate('file')">
+          <IconFile />
+        </button>
+        <button class="fe-btn" :title="t('fileExplorer.newFolder')" @click="startCreate('dir')">
+          <IconFolder />
+        </button>
         <button class="fe-btn" :disabled="isRoot" :title="t('fileExplorer.goUp')" @click="goUp">
           <IconArrowUp />
         </button>
         <button class="fe-btn" :title="t('fileExplorer.refresh')" @click="refresh">
           <IconRefresh />
         </button>
+        <button
+          class="fe-btn"
+          :title="layout === 'row' ? t('fileExplorer.layoutVertical') : t('fileExplorer.layoutHorizontal')"
+          @click="toggleLayout"
+        >
+          <IconSplitV v-if="layout === 'row'" />
+          <IconSplitH v-else />
+        </button>
         <button class="fe-btn" :title="t('common.close')" @click="emit('close')">
           <IconClose />
         </button>
       </div>
     </header>
-    <div class="fe-body">
+    <div class="fe-body" :class="layout">
       <div class="fe-list">
         <div v-if="loading" class="fe-status">{{ t('fileExplorer.loading') }}</div>
         <div v-else-if="error" class="fe-status fe-error-status">{{ error }}</div>
@@ -256,7 +452,7 @@ watch(() => props.root, (newRoot) => {
           {{ t('fileExplorer.emptyDir') }}
         </div>
         <div v-else class="fe-list-inner">
-          <button
+          <div
             v-for="e in entries"
             :key="e.name"
             class="fe-item"
@@ -267,10 +463,42 @@ watch(() => props.root, (newRoot) => {
             <IconFile v-else class="fe-ico" />
             <span class="fe-name">{{ e.name }}</span>
             <span class="fe-meta">{{ e.isDir ? formatTime(e.mtimeMs) : formatSize(e.size) }}</span>
-          </button>
+            <button
+              class="fe-item-del"
+              v-tooltip="t('fileExplorer.delete')"
+              :aria-label="t('fileExplorer.delete')"
+              @click.stop="requestDelete(e)"
+            >
+              <IconTrash />
+            </button>
+          </div>
         </div>
       </div>
       <div class="fe-preview" ref="previewEl">
+        <div class="fe-preview-tools" v-if="previewKind === 'markdown' || previewKind === 'code' || previewKind === 'text'">
+          <template v-if="!editMode">
+            <span v-if="previewTruncated" class="fe-no-edit" :title="t('fileExplorer.editTooLarge')">
+              {{ t('fileExplorer.noEdit') }}
+            </span>
+            <button
+              v-else
+              class="fe-btn fe-edit-btn"
+              v-tooltip="t('fileExplorer.edit')"
+              @click="startEdit"
+            >
+              <IconPencil />
+            </button>
+          </template>
+          <template v-else>
+            <button class="fe-btn" v-tooltip="t('fileExplorer.save')" :disabled="editSaving" @click="saveEdit">
+              <IconCheck />
+            </button>
+            <button class="fe-btn" v-tooltip="t('common.cancel')" :disabled="editSaving" @click="cancelEdit">
+              <IconClose />
+            </button>
+          </template>
+        </div>
+        <div v-if="toast" class="fe-toast">{{ toast }}</div>
         <div v-if="!previewKind" class="fe-preview-hint">
           {{ t('fileExplorer.selectHint') }}
         </div>
@@ -283,6 +511,13 @@ watch(() => props.root, (newRoot) => {
         <div v-else-if="previewKind === 'image'" class="fe-preview-image-wrap">
           <img :src="previewImageSrc" class="fe-preview-image" alt="" />
         </div>
+        <textarea
+          v-else-if="editMode"
+          ref="editTextarea"
+          v-model="editDraft"
+          class="fe-editor"
+          spellcheck="false"
+        ></textarea>
         <div v-else-if="previewKind === 'markdown'" class="fe-preview-md">
           <div v-html="renderedMd"></div>
           <div v-if="previewTruncated" class="fe-truncated-warn">
@@ -305,6 +540,44 @@ watch(() => props.root, (newRoot) => {
         </div>
       </div>
     </div>
+
+    <!-- 新建文件 / 文件夹命名弹窗 -->
+    <div v-if="createDialog" class="app-overlay" @click.self="cancelCreate">
+      <div class="modal rename-modal">
+        <h3>{{ createDialog.kind === 'file' ? t('fileExplorer.newFileTitle') : t('fileExplorer.newFolderTitle') }}</h3>
+        <input
+          ref="createInput"
+          v-model="createDialog.name"
+          type="text"
+          class="rename-input"
+          :placeholder="createDialog.kind === 'file' ? 'notes.txt' : 'my-folder'"
+          :disabled="createDialog.busy"
+          spellcheck="false"
+          @keydown.enter.prevent="confirmCreate"
+          @keydown.esc.prevent="cancelCreate"
+        />
+        <div v-if="createDialog.err" class="fe-dialog-err">{{ createDialog.err }}</div>
+        <div class="modal-actions">
+          <button class="btn" :disabled="createDialog.busy" @click="cancelCreate">
+            {{ t('common.cancel') }}
+          </button>
+          <button class="btn primary" :disabled="createDialog.busy" @click="confirmCreate">
+            {{ t('common.ok') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除确认（软删进共享回收站） -->
+    <ConfirmModal
+      :show="!!deleteTarget"
+      :title="deleteTarget?.isDir ? t('fileExplorer.deleteFolderTitle') : t('fileExplorer.deleteFileTitle')"
+      :message="t('fileExplorer.deleteConfirm', { name: deleteTarget?.name ?? '' })"
+      :ok-text="t('fileExplorer.delete')"
+      :danger="true"
+      @confirm="confirmDelete"
+      @cancel="cancelDelete"
+    />
   </div>
 </template>
 
@@ -361,6 +634,23 @@ watch(() => props.root, (newRoot) => {
   display: flex;
   flex: 1;
   overflow: hidden;
+  min-height: 0;
+}
+/* 上下布局：目录树在上、预览在下 */
+.fe-body.col {
+  flex-direction: column;
+}
+.fe-body.col .fe-list {
+  width: auto;
+  min-width: 0;
+  max-height: 220px;
+  flex: 0 0 auto;
+  border-right: none;
+  border-bottom: 1px solid var(--border);
+}
+.fe-body.col .fe-preview {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 .fe-list {
   width: 260px;
@@ -368,6 +658,7 @@ watch(() => props.root, (newRoot) => {
   overflow-y: auto;
   border-right: 1px solid var(--border);
   background: var(--surface);
+  flex-shrink: 0;
 }
 .fe-list-inner {
   display: flex;
@@ -393,11 +684,76 @@ watch(() => props.root, (newRoot) => {
 .fe-ico.dir { color: var(--text-mute); }
 .fe-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fe-meta { font-size: 11px; color: var(--text-mute); white-space: nowrap; }
+.fe-item-del {
+  flex-shrink: 0;
+  display: none;
+  align-items: center;
+  background: none;
+  border: none;
+  padding: 2px;
+  cursor: pointer;
+  color: var(--text-mute);
+  border-radius: 4px;
+}
+.fe-item-del:hover { color: var(--danger, #e53e3e); background: var(--surface-hover); }
+.fe-item:hover .fe-item-del { display: flex; }
 .fe-preview {
   flex: 1;
   overflow: auto;
   padding: 16px;
   background: var(--surface);
+  position: relative;
+}
+.fe-preview-tools {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  z-index: 2;
+  background: var(--surface);
+  border-radius: 6px;
+}
+.fe-no-edit {
+  font-size: 11px;
+  color: var(--text-mute);
+  padding: 2px 6px;
+}
+.fe-editor {
+  width: 100%;
+  height: 100%;
+  min-height: 200px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: var(--surface);
+  color: var(--text);
+  font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  tab-size: 2;
+}
+.fe-dialog-err {
+  color: var(--danger, #e53e3e);
+  font-size: 12px;
+  margin: 6px 0 0;
+}
+.fe-toast {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  max-width: 90%;
+  padding: 6px 14px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--danger, #e53e3e);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .fe-status {
   padding: 24px 16px;

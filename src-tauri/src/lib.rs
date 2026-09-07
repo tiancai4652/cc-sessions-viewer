@@ -1973,6 +1973,61 @@ fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+// ---- 文件浏览器：新建 / 保存 / 软删（本地 fs / 远程 SSH 按 host 自动分发）----
+
+/// 新建空文件或目录。`is_dir=true` 建目录，否则建空文件。目标已存在 / 父目录缺失报错。
+#[tauri::command]
+fn file_create(path: String, is_dir: bool, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_file_create(host_id, &path, is_dir);
+    }
+    let p = PathBuf::from(&path);
+    if p.exists() {
+        return Err("目标已存在".to_string());
+    }
+    let parent = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+    if !parent.map(|dir| dir.is_dir()).unwrap_or(false) {
+        return Err("父目录不存在".to_string());
+    }
+    if is_dir {
+        fs::create_dir(&p).map_err(|e| format!("Failed to create directory: {e}"))?;
+    } else {
+        fs::write(&p, "").map_err(|e| format!("Failed to create file: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 保存文本文件内容（覆盖写）。文件浏览器编辑保存用；父目录必须已存在。
+#[tauri::command]
+fn file_write_text(path: String, content: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_write_text_file(host_id, &path, &content);
+    }
+    let p = PathBuf::from(&path);
+    if p.is_dir() {
+        return Err("目标是一个目录".to_string());
+    }
+    let parent = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+    if !parent.map(|dir| dir.is_dir()).unwrap_or(false) {
+        return Err("父目录不存在".to_string());
+    }
+    fs::write(&p, content).map_err(|e| format!("Failed to write file: {e}"))?;
+    Ok(())
+}
+
+/// 软删文件 / 目录：一律进共享回收站（本地 `~/.claude/.session-viewer-trash/`，远程
+/// 远端同名目录），绝不直接 rm。回收站内保留 `.meta`，可手动还原。
+#[tauri::command]
+fn file_delete(path: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    if let Some(host_id) = &host {
+        return remote::remote_file_soft_delete(host_id, &path);
+    }
+    crate::trash::soft_delete_file(&path)
+}
+
 // ---- CLI 环境检测 ----
 
 #[tauri::command]
@@ -2833,6 +2888,9 @@ pub fn run() {
             remote_list_dir,
             list_dir_files,
             read_text_file,
+            file_create,
+            file_write_text,
+            file_delete,
             watch_session,
             unwatch_session,
             check_watched_session,

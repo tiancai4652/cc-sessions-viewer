@@ -280,6 +280,61 @@ pub fn soft_delete(agent: &str, path: &str, project_label: &str) -> Result<(), S
     soft_delete_in(&trash_dir(), agent, path, project_label)
 }
 
+/// 文件浏览器用：把任意文件 / 目录软删进共享回收站（`~/.claude/.session-viewer-trash/`），
+/// 绝不直接 `rm`。这不是会话删除 —— 元数据标 `storageKind:"file"`，`list_in` 只列 jsonl
+/// 会话，所以普通文件不会污染 App 的会话回收站列表，但保留 `.meta` 供手动恢复：
+/// `mv <回收站项> <originalPath 所在目录>` 即可还原。
+pub fn soft_delete_file(path: &str) -> Result<(), String> {
+    let directory = trash_dir();
+    let source = PathBuf::from(path);
+    if !source.exists() {
+        return Err("File does not exist".to_string());
+    }
+    if fs::symlink_metadata(&source)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("Refusing to delete a symlink".to_string());
+    }
+    // 防呆：不让用户把回收站目录本身 / 其父级再删进自己。
+    let trash_canon = fs::canonicalize(&directory).unwrap_or(directory.clone());
+    let source_canon = fs::canonicalize(&source).unwrap_or(source.clone());
+    if source_canon.starts_with(&trash_canon) {
+        return Err("Path is inside the trash directory".to_string());
+    }
+    let is_directory = source.is_dir();
+    let base = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "item".to_string());
+    let trash_name = unique_trash_name(&directory, &base);
+    let destination = directory.join(&trash_name);
+    let meta_path = directory.join(format!("{trash_name}.meta"));
+    let meta = serde_json::json!({
+        "agent": "file",
+        "originalPath": source.to_string_lossy(),
+        "originalRootPath": source.to_string_lossy(),
+        "entryRelativePath": "",
+        // 统一标 file（含目录）：让 list_in 按「非 jsonl」跳过，不污染会话回收站列表。
+        "storageKind": "file",
+        "projectLabel": "",
+        "deletedAt": now_millis(),
+        "isDirectory": is_directory,
+    });
+    write_meta(&meta_path, &meta)?;
+    let kind = if is_directory {
+        SessionStorageKind::Directory
+    } else {
+        SessionStorageKind::File
+    };
+    if let Err(error) = move_storage(&source, &destination, kind) {
+        let _ = fs::remove_file(&meta_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn read_meta(path: &Path) -> Value {
     fs::read_to_string(path)
         .ok()

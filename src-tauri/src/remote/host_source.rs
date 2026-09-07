@@ -245,14 +245,45 @@ impl HostSource {
         for row in rows {
             let id = row_str(&row, "id").unwrap_or("").to_string();
             let worktree = row_str(&row, "worktree").unwrap_or("").to_string();
-            let count = row_i64(&row, "COUNT(s.id)").max(0) as usize;
-            let last = row_i64(&row, "COALESCE(MAX(s.time_updated), p.time_updated)");
+            let count = row_i64(&row, "session_count").max(0) as usize;
+            let last = row_i64(&row, "last_modified");
             if count == 0 { continue; }
+            // `global` 是 opencode 的"未归类"大杂烩（worktree="/" 无意义），
+            // 会话由下方按 directory 拆分展示，整行隐藏（与本地一致）。
+            if id == crate::agents::opencode::GLOBAL_PROJECT_ID { continue; }
             out.push(ProjectInfo {
                 dir_name: id,
                 display_path: worktree,
                 session_count: count,
                 last_modified: last.max(0) as u64,
+                exists: true,
+                bookmarked: false,
+                parent_dir_name: None,
+                worktree_name: None,
+            });
+        }
+        // `global` 会话按 directory 拆成伪项目；目录已被真实项目占用的跳过
+        // （那些会话已计入真实项目计数，list_sessions 也按同一收养语义返回）。
+        let arch = if include_archived { "1" } else { "0" };
+        let split_sql = format!(
+            "SELECT s.directory AS dir, COUNT(s.id) AS n, MAX(s.time_updated) AS last \
+             FROM session s WHERE s.project_id = {gid} AND s.parent_id IS NULL \
+               AND ({arch} OR s.time_archived IS NULL) GROUP BY s.directory",
+            gid = sql_str(crate::agents::opencode::GLOBAL_PROJECT_ID),
+            arch = arch,
+        );
+        for row in self.sqlite(&split_sql)? {
+            let dir = row_str(&row, "dir").unwrap_or("").to_string();
+            let n = row_i64(&row, "n").max(0) as usize;
+            let last = row_i64(&row, "last").max(0) as u64;
+            if n == 0 { continue; }
+            let display = if dir.is_empty() { "(unknown directory)".to_string() } else { dir.clone() };
+            if out.iter().any(|p| p.display_path == display) { continue; }
+            out.push(ProjectInfo {
+                dir_name: format!("{}{}", crate::agents::opencode::GLOBAL_DIR_PREFIX, dir),
+                display_path: display,
+                session_count: n,
+                last_modified: last,
                 exists: true,
                 bookmarked: false,
                 parent_dir_name: None,
@@ -266,9 +297,43 @@ impl HostSource {
     fn opencode_list_sessions(&self, project_key: &str, offset: usize, limit: usize, include_archived: bool) -> Result<SessionPage, String> {
         let cols = crate::agents::opencode::SESSION_COLS;
         let arch = if include_archived { "1" } else { "0" };
-        let count_sql = format!("SELECT COUNT(*) FROM session s WHERE s.project_id = {pk} AND s.parent_id IS NULL AND ({arch} OR s.time_archived IS NULL)", pk = sql_str(project_key));
+        let gid = crate::agents::opencode::GLOBAL_PROJECT_ID;
+        // 与本地 list_sessions_impl 同一语义：真实项目并入同目录的 global 会话；
+        // 伪项目 `global:<dir>` 作为 project_id 永不命中，按目录过滤 global 会话。
+        let base = format!("s.project_id = {}", sql_str(project_key));
+        let adopt = match crate::agents::opencode::global_dir_of(project_key).map(str::to_string) {
+            Some(dir) => Some(format!(
+                "(s.project_id = {gid} AND s.directory = {dir})",
+                gid = sql_str(gid),
+                dir = sql_str(&dir),
+            )),
+            None => {
+                let wt = self
+                    .sqlite(&format!(
+                        "SELECT worktree FROM project WHERE id = {}",
+                        sql_str(project_key)
+                    ))?
+                    .first()
+                    .and_then(|r| row_str(r, "worktree").map(str::to_string))
+                    .unwrap_or_default();
+                if wt.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "(s.project_id = {gid} AND s.directory = {wt})",
+                        gid = sql_str(gid),
+                        wt = sql_str(&wt),
+                    ))
+                }
+            }
+        };
+        let scope = match adopt {
+            Some(a) => format!("({base} OR {a})", base = base, a = a),
+            None => base,
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM session s WHERE {scope} AND s.parent_id IS NULL AND ({arch} OR s.time_archived IS NULL)");
         let total: i64 = self.sqlite(&count_sql)?.first().and_then(|r| r.get("COUNT(*)").and_then(Value::as_i64)).unwrap_or(0);
-        let list_sql = format!("SELECT {cols} FROM session s WHERE s.project_id = {pk} AND s.parent_id IS NULL AND ({arch} OR s.time_archived IS NULL) ORDER BY s.time_updated DESC LIMIT {limit} OFFSET {offset}", pk = sql_str(project_key));
+        let list_sql = format!("SELECT {cols} FROM session s WHERE {scope} AND s.parent_id IS NULL AND ({arch} OR s.time_archived IS NULL) ORDER BY s.time_updated DESC LIMIT {limit} OFFSET {offset}");
         let rows = self.sqlite(&list_sql)?;
         let mut sessions = Vec::new();
         for row in rows {

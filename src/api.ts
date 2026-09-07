@@ -102,6 +102,18 @@ export const listDirFiles = (path: string, maxEntries = 500) =>
 export const readTextFile = (path: string, maxBytes?: number) =>
   invoke<TextFileContent>('read_text_file', { path, maxBytes, host: activeHostId.value })
 
+/** 新建空文件 / 目录（本地 fs / 远程 SSH 按 activeHostId 自动分发）。 */
+export const fileCreate = (path: string, isDir: boolean) =>
+  invoke<void>('file_create', { path, isDir, host: activeHostId.value })
+
+/** 保存文本文件（覆盖写；文件浏览器编辑保存用）。 */
+export const fileWriteText = (path: string, content: string) =>
+  invoke<void>('file_write_text', { path, content, host: activeHostId.value })
+
+/** 软删文件 / 目录 —— 一律进共享回收站，绝不直接 rm 原始内容。 */
+export const fileDelete = (path: string) =>
+  invoke<void>('file_delete', { path, host: activeHostId.value })
+
 /** 在 `projectPath` 下新建 git worktree（同名新分支），落到
  *  `<projectPath>/.claude/worktrees/<name>`。返回新 worktree 的绝对路径。 */
 export const createWorktree = (projectPath: string, name: string) =>

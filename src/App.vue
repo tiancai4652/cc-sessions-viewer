@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, onMounted, onUnmounted, watch, nextTick, provide, defineAsyncComponent } from 'vue'
+import { ref, shallowRef, computed, onMounted, onUnmounted, watch, watchEffect, nextTick, provide, defineAsyncComponent } from 'vue'
 import type { Agent, ProjectInfo, SessionMeta, TrashItem, Msg, UsageSummary } from './types'
 import { agentLabel, agentSupports } from './agentMeta'
 import * as api from './api'
@@ -57,7 +57,7 @@ import { recordRecent } from './recents'
 import { recordExport, type ExportRecord } from './exportHistory'
 import { globalSearchOpen, openGlobalSearch } from './globalSearch'
 import { runBackgroundCheck } from './updateCheck'
-import { installSessionWatchListeners, type WatchedSession } from './sessionWatch'
+import { installSessionWatchListeners, setCurrentViewing, type WatchedSession } from './sessionWatch'
 import { refreshTurnHookStatus } from './turnHookStatus'
 import {
   acknowledgeDesktopPetTask,
@@ -385,6 +385,36 @@ const chatMsgs = computed<Msg[]>(() => {
   if (tab.type === 'chat') return tab.chatSession?.msgs ?? []
   return []
 })
+// 当前正在查看的会话 → 关注列表高亮（需求：跨 host/agent 唯一，与 openWatchSession 判定一致）。
+// 优先级：聚焦 pane 的 TUI tab > view tab（session 只读 / chat GUI）。GUI chat 无来源
+// transcript 时用 sessionId 兜底匹配。
+watchEffect(() => {
+  const hostId = activeHostId.value
+  const tuiTab = currentActiveTab()
+  if (tuiTab && tuiTab.sessionPath && !tuiTab.isShell) {
+    setCurrentViewing({ agent: tuiTab.agent, hostId, path: tuiTab.sessionPath })
+    return
+  }
+  const tab = activeViewTab.value
+  if (tab) {
+    if (tab.type === 'session' && tab.session?.path) {
+      setCurrentViewing({ agent: tab.agent, hostId, path: tab.session.path })
+      return
+    }
+    if (tab.type === 'chat') {
+      if (tab.sourceSession?.path) {
+        setCurrentViewing({ agent: tab.agent, hostId, path: tab.sourceSession.path })
+      } else if (tab.chatSession?.sessionId) {
+        setCurrentViewing({ agent: tab.agent, hostId, path: null, sessionId: tab.chatSession.sessionId })
+      } else {
+        setCurrentViewing(null)
+      }
+      return
+    }
+  }
+  setCurrentViewing(null)
+})
+
 // 每个项目最近活跃的 TUI tab —— 切项目再切回来时据此恢复 TUI 层。
 // 存 sessionPath（跨重启稳定）而非 uiId（重启后变）。
 const activeTuiByProject = new Map<string, { uiId?: number; sessionPath: string; isShell?: boolean }>()
@@ -2250,9 +2280,12 @@ async function openHistorySession(rec: ExportRecord) {
   }
 }
 
-// 点开侧栏「关注」列表里的一条：与「列表 resume」同一入口 openOrFocusTui，内部按
-// sessionPath 去重 —— 同会话已有终端就 focus 过去，绝不新开（也避免撞后端独占锁）。
-// 关注项跨 agent / 跨主机（local 或远程 host），因此先切 host + agent + 项目。
+// 点开侧栏「关注」列表里的一条。关注项跨 agent / 跨主机（local 或远程 host），因此先切
+// host + agent + 项目：
+//   · 本机项：与「列表 resume」同一入口 openOrFocusTui —— 内部按 sessionPath 去重，
+//     同会话已有终端就 focus 过去，否则 resume 进内嵌终端；
+//   · 远程项：没有本地终端可 focus，走「列表点开」同一套 openChat 直达会话内容页
+//     （ChatView 只读回放 / GUI chat），避免落回会话列表。
 async function openWatchSession(item: WatchedSession) {
   setActiveTui(null)
   openTrashItem.value = null
@@ -2306,18 +2339,45 @@ async function openWatchSession(item: WatchedSession) {
   panesProject.value = activeDir.value
   if (!cwd) cwd = activeProject.value?.displayPath ?? ''
 
-  try {
-    await openOrFocusTui({
-      agent: item.agent,
-      projectKey: activeProject.value?.dirName ?? activeDir.value ?? '',
-      sessionId: item.sessionId || item.id,
-      sessionPath: item.path,
-      title: item.title || shortName(item.path),
-      cwd,
-    })
-  } catch (e) {
-    notify(`${e}`, true)
+  const meta: SessionMeta = {
+    id: item.sessionId ?? '',
+    fileName: shortName(item.path),
+    path: item.path,
+    title: item.title || shortName(item.path),
+    cwd: cwd || undefined,
+    modified: 0,
+    size: 0,
+    messageCount: 0,
+    codexAppListRank: null,
+    codexAppListScanned: 0,
+    codexAppFirstPageSize: 0,
+    codexAppFirstPagePosition: 0,
+    codexInternal: false,
+    codexArchived: false,
   }
+
+  // 本机关注项沿用原语义：resume 进内嵌终端（openOrFocusTui 内部按 sessionPath 去重，
+  // 同会话已有终端就 focus，绝不新开 —— 也避免撞后端独占锁）。
+  if (item.hostId === null) {
+    try {
+      await openOrFocusTui({
+        agent: item.agent,
+        projectKey: activeProject.value?.dirName ?? activeDir.value ?? '',
+        sessionId: item.sessionId || item.id,
+        sessionPath: item.path,
+        title: meta.title,
+        cwd,
+      })
+    } catch (e) {
+      notify(`${e}`, true)
+    }
+    return
+  }
+
+  // 远程关注项：没有本地终端 TUI 可 focus，直接复用「列表点开」的同一套逻辑 openChat
+  // 进入会话内容页（ChatView 只读回放 / GUI chat）—— 修复此前只落到会话列表的问题。
+  // 若已有指向该会话的 view tab，openChat 会先聚焦它。
+  await openChat(meta)
 }
 
 // 会话统计入口：从 ChatTopbar 的统计按钮触发，跳到独立统计页面。

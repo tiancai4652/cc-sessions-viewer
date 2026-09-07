@@ -38,6 +38,8 @@ https://github.com/user-attachments/assets/9bcb92a8-e5b8-40e5-b492-af252162309b
 - **Live model pricing** — browseable pricing table including Claude, Codex, and Grok / xAI, auto-updated from upstream
 - **Flexible export** — single session or batches to offline-readable Markdown, HTML, or lossless JSON
 - **Bookmarks** — pin any folder to the sidebar for quick access, per agent
+- **File browser** — browse project files on local and remote hosts: create files/folders, edit text/code files and save, soft-delete any file type (always into the shared trash `~/.claude/.session-viewer-trash/`, never `rm`); the tree supports side-by-side / stacked layout toggle (preference persisted)
+- **Session watch** — the watch list highlights the session you're currently viewing; local items jump back to their terminal, remote-host items open the session content directly
 - **Rename & delete** — session renames sync back to the CLI; soft-delete moves to shared trash with restore support
 - **Read-only safety** — original JSONL is never touched, never `rm`
 
