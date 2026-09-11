@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { formatSize, renderText, formatTime } from '../format'
 import { highlightAllCodeBlocks, rehighlightAllCodeBlocks, canonicalLang, langLabel } from '../shikiHighlight'
 import { renderAllMermaid, resetMermaidForTheme } from '../mermaid'
 import { renderAllMath } from '../mathRender'
 import { theme } from '../settings'
+import { activeHostId } from '../hostState'
 import * as api from '../api'
 import type { FileTreeEntry } from '../types'
 import {
@@ -16,8 +17,6 @@ import {
   IconCheck,
   IconPencil,
   IconTrash,
-  IconSplitV,
-  IconSplitH,
 } from '../components/icons'
 import ConfirmModal from '../modals/ConfirmModal.vue'
 import { t } from '../i18n'
@@ -76,14 +75,85 @@ function loadLayout(): 'row' | 'col' {
     return 'row'
   }
 }
-function toggleLayout() {
-  layout.value = layout.value === 'row' ? 'col' : 'row'
+function setLayout(v: 'row' | 'col') {
+  layout.value = v
   try {
-    localStorage.setItem(LAYOUT_KEY, layout.value)
+    localStorage.setItem(LAYOUT_KEY, v)
   } catch {
     /* 配额满 / 隐私模式：丢了只是下次回默认 */
   }
 }
+
+// —— 右键菜单：条目（复制完整路径 / 本地 Finder 打开）+ 预览区（复制选中内容）——
+type FeCtxTarget =
+  | { kind: 'entry'; entry: FileTreeEntry; fullPath: string }
+  | { kind: 'preview' }
+const feCtx = ref<{ x: number; y: number; target: FeCtxTarget } | null>(null)
+const feCtxEl = ref<HTMLElement>()
+let ctxToastTimer = 0
+
+function openEntryContext(e: MouseEvent, entry: FileTreeEntry) {
+  feCtx.value = {
+    x: e.clientX,
+    y: e.clientY,
+    target: { kind: 'entry', entry, fullPath: joinPath(path.value, entry.name) },
+  }
+}
+
+function openPreviewContext(e: MouseEvent) {
+  // 编辑态的 textarea 交给系统原生菜单（自带复制/粘贴），不拦截也不自定义。
+  if (editMode.value) return
+  e.preventDefault()
+  feCtx.value = { x: e.clientX, y: e.clientY, target: { kind: 'preview' } }
+}
+
+function closeFeCtx() {
+  feCtx.value = null
+}
+
+function previewSelectionText(): string {
+  const sel = window.getSelection()
+  return sel?.toString() ?? ''
+}
+
+function copyTextFe(text: string) {
+  void navigator.clipboard?.writeText(text)
+  toast.value = t('fileExplorer.copied')
+  window.clearTimeout(ctxToastTimer)
+  ctxToastTimer = window.setTimeout(() => { toast.value = '' }, 1600)
+}
+
+function pickCopyPath() {
+  const target = feCtx.value?.target
+  if (target?.kind !== 'entry') return
+  copyTextFe(target.fullPath)
+  closeFeCtx()
+}
+
+function pickRevealFinder() {
+  const target = feCtx.value?.target
+  if (target?.kind !== 'entry') return
+  closeFeCtx()
+  // 远程主机的路径在本机 Finder 里无意义：入口只在本地渲染。
+  void api.revealInFinder(target.fullPath).catch((err) => {
+    toast.value = String(err)
+    window.clearTimeout(ctxToastTimer)
+    ctxToastTimer = window.setTimeout(() => { toast.value = '' }, 2400)
+  })
+}
+
+function pickCopySelection() {
+  const text = previewSelectionText()
+  if (!text) return
+  copyTextFe(text)
+  closeFeCtx()
+}
+
+function onFeDocClick(e: MouseEvent) {
+  if (feCtx.value && !feCtxEl.value?.contains(e.target as Node)) closeFeCtx()
+}
+onMounted(() => document.addEventListener('click', onFeDocClick))
+onUnmounted(() => document.removeEventListener('click', onFeDocClick))
 
 // —— 新建文件 / 文件夹（行内小弹窗填名字）——
 const createDialog = ref<{ kind: 'file' | 'dir'; name: string; busy: boolean; err: string } | null>(null)
@@ -431,14 +501,17 @@ watch(() => props.root, (newRoot) => {
         <button class="fe-btn" :title="t('fileExplorer.refresh')" @click="refresh">
           <IconRefresh />
         </button>
-        <button
-          class="fe-btn"
-          :title="layout === 'row' ? t('fileExplorer.layoutVertical') : t('fileExplorer.layoutHorizontal')"
-          @click="toggleLayout"
-        >
-          <IconSplitV v-if="layout === 'row'" />
-          <IconSplitH v-else />
-        </button>
+        <!-- 布局切换：带文字的分段控件（图标按钮用户找不到 —— 2026-09-10 用户反馈） -->
+        <div class="fe-layout-switch" role="group" :aria-label="t('fileExplorer.layoutSwitch')">
+          <button
+            :class="{ active: layout === 'row' }"
+            @click="setLayout('row')"
+          >{{ t('fileExplorer.layoutRow') }}</button>
+          <button
+            :class="{ active: layout === 'col' }"
+            @click="setLayout('col')"
+          >{{ t('fileExplorer.layoutCol') }}</button>
+        </div>
         <button class="fe-btn" :title="t('common.close')" @click="emit('close')">
           <IconClose />
         </button>
@@ -458,6 +531,7 @@ watch(() => props.root, (newRoot) => {
             class="fe-item"
             :class="{ active: selectedPath === joinPath(path, e.name) }"
             @click="openEntry(e)"
+            @contextmenu.prevent="openEntryContext($event, e)"
           >
             <IconFolder v-if="e.isDir" class="fe-ico dir" />
             <IconFile v-else class="fe-ico" />
@@ -474,7 +548,36 @@ watch(() => props.root, (newRoot) => {
           </div>
         </div>
       </div>
-      <div class="fe-preview" ref="previewEl">
+      <!-- 预览区右键：复制选中的内容（编辑态交回系统原生菜单）。 -->
+      <div class="fe-preview" ref="previewEl" @contextmenu="openPreviewContext">
+        <!-- 条目 / 预览区右键菜单（position:fixed 跟随光标，点外部关闭） -->
+        <div
+          v-if="feCtx"
+          ref="feCtxEl"
+          class="fe-ctx-menu"
+          :style="{ left: feCtx.x + 'px', top: feCtx.y + 'px' }"
+        >
+          <template v-if="feCtx.target.kind === 'entry'">
+            <button class="fe-ctx-item" @click="pickCopyPath">
+              {{ t('fileExplorer.copyPath') }}
+            </button>
+            <button
+              v-if="activeHostId === null"
+              class="fe-ctx-item"
+              @click="pickRevealFinder"
+            >
+              {{ t('fileExplorer.revealFinder') }}
+            </button>
+          </template>
+          <button
+            v-else
+            class="fe-ctx-item"
+            :disabled="!previewSelectionText()"
+            @click="pickCopySelection"
+          >
+            {{ t('fileExplorer.copySelection') }}
+          </button>
+        </div>
         <div class="fe-preview-tools" v-if="previewKind === 'markdown' || previewKind === 'code' || previewKind === 'text'">
           <template v-if="!editMode">
             <span v-if="previewTruncated" class="fe-no-edit" :title="t('fileExplorer.editTooLarge')">
@@ -630,6 +733,55 @@ watch(() => props.root, (newRoot) => {
 }
 .fe-btn:hover { background: var(--surface-hover); }
 .fe-btn:disabled { opacity: 0.4; cursor: default; }
+/* 布局切换分段控件：带文字（左右 | 上下），比纯图标按钮显眼 */
+.fe-layout-switch {
+  display: flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  overflow: hidden;
+  margin: 0 4px;
+}
+.fe-layout-switch button {
+  background: none;
+  border: none;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text-mute);
+  white-space: nowrap;
+}
+.fe-layout-switch button + button { border-left: 1px solid var(--border-strong); }
+.fe-layout-switch button.active {
+  background: var(--surface-active);
+  color: var(--text);
+  font-weight: 600;
+}
+/* 右键菜单：跟随光标的浮层 */
+.fe-ctx-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 168px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.fe-ctx-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 6px 10px;
+  font-size: 13px;
+  border-radius: 5px;
+  cursor: pointer;
+  color: var(--text);
+  white-space: nowrap;
+}
+.fe-ctx-item:hover:not(:disabled) { background: var(--surface-hover); }
+.fe-ctx-item:disabled { color: var(--text-mute); cursor: default; opacity: 0.55; }
 .fe-body {
   display: flex;
   flex: 1;

@@ -64,6 +64,7 @@ import IconSelectRaw from '~icons/lucide/list-checks'
 import IconPlusRaw from '~icons/lucide/plus'
 import IconHistoryRaw from '~icons/lucide/history'
 import IconStarRaw from '~icons/lucide/star'
+import IconGripVerticalRaw from '~icons/lucide/grip-vertical'
 import IconCalendarClockRaw from '~icons/lucide/calendar-clock'
 import IconExportHistoryRaw from '~icons/lucide/clock-arrow-down'
 import IconMoreRaw from '~icons/lucide/more-horizontal'
@@ -150,6 +151,7 @@ export const IconSelect = IconSelectRaw
 export const IconPlus = IconPlusRaw
 export const IconHistory = IconHistoryRaw
 export const IconStar = IconStarRaw
+export const IconGripVertical = IconGripVerticalRaw
 export const IconCalendarClock = IconCalendarClockRaw
 export const IconExportHistory = IconExportHistoryRaw
 export const IconMore = IconMoreRaw

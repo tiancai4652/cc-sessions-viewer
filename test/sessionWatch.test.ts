@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
+  applyWatchFileActivity,
   applyWatchTurnSignal,
   chatSessionWatchStatus,
   findWatchByPath,
@@ -161,5 +162,43 @@ describe('sessionWatch', () => {
     expect(chatSessionWatchStatus(chat({ lastTurnOutcome: 'failed' }))).toBe('failed')
     expect(chatSessionWatchStatus(chat({ status: 'error' }))).toBe('failed')
     expect(chatSessionWatchStatus(chat())).toBeNull()
+  })
+
+  it('promotes stale/idle watch states to working on fresh file activity', () => {
+    toggleWatch({ agent: 'claude', hostId: null, path: '/tmp/fresh.jsonl', projectKey: 'p', title: 'T' })
+    const id = findWatchByPath('claude', '/tmp/fresh.jsonl')!.id
+    const now = Date.now()
+    // 关注后（idle）transcript 近期有写入 → working（「关注后一直空闲」的兜底）。
+    applyWatchFileActivity(id, now - 3_000, now)
+    expect(watchStatus('claude', '/tmp/fresh.jsonl')).toBe('working')
+    // 写入停止 → 兜底 working 回落 idle。
+    applyWatchFileActivity(id, now - 60_000, now)
+    expect(watchStatus('claude', '/tmp/fresh.jsonl')).toBe('idle')
+    // 过期的 done（上一轮 hook 完成、新一轮没发信号）也被文件活动救回 working。
+    const runtime = watchRuntime.value[id]
+    watchRuntime.value = { ...watchRuntime.value, [id]: { ...runtime, status: 'done' } }
+    applyWatchFileActivity(id, now - 1_000, now)
+    expect(watchStatus('claude', '/tmp/fresh.jsonl')).toBe('working')
+    // mtime 未知（0）不动任何状态。
+    applyWatchFileActivity(id, 0, now)
+    expect(watchStatus('claude', '/tmp/fresh.jsonl')).toBe('working')
+  })
+
+  it('hook signal reclaims authority over the file-activity fallback', () => {
+    toggleWatch({ agent: 'codex', hostId: null, path: '/tmp/hook.jsonl', projectKey: 'p', title: 'T' })
+    const id = findWatchByPath('codex', '/tmp/hook.jsonl')!.id
+    const now = Date.now()
+    applyWatchFileActivity(id, now - 1_000, now)
+    expect(watchStatus('codex', '/tmp/hook.jsonl')).toBe('working')
+    // hook 完成 → 权威 done；文件 stale 时兜底不得把权威状态拉低。
+    watchRuntime.value = { ...watchRuntime.value, [id]: { status: 'done', updatedAt: now } }
+    applyWatchFileActivity(id, now - 60_000, now)
+    expect(watchStatus('codex', '/tmp/hook.jsonl')).toBe('done')
+    // 但新一轮 hook started 信号照常覆盖一切。
+    watchRuntime.value = {
+      ...watchRuntime.value,
+      [id]: applyWatchTurnSignal({ status: 'done', updatedAt: now }, 'started', 'p1'),
+    }
+    expect(watchStatus('codex', '/tmp/hook.jsonl')).toBe('working')
   })
 })

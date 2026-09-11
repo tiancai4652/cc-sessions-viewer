@@ -260,6 +260,18 @@ pub struct SessionPage {
     pub sessions: Vec<SessionMeta>,
 }
 
+/// `read_session_page` 的一页结果 —— 尾部优先分页读取。
+/// `cursor` 对调用方不透明：为 `Some` 时原样传回下一次调用即可取更早的一批；
+/// `has_older=false` 表示已经到文件开头，不再有更早的消息。
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMsgPage {
+    pub messages: Vec<Msg>,
+    pub has_older: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffLine {
@@ -361,6 +373,10 @@ pub struct Block {
     /// tool's JSON payload into the conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_todo_summary: Option<PiTodoSummary>,
+    /// 载荷超大被后端截断（见 `util::truncate_msg_payloads`）。前端据此折叠展示，
+    /// 不渲染截断标记时保持 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]

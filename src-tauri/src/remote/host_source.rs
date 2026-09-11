@@ -14,12 +14,14 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::agent_command::AgentCommand;
+use crate::agents::pagination;
 use crate::agents::{ChatEvent, ChatProcessModel, SessionSource, SessionStorageKind, SessionStorageUnit};
 use crate::remote::ssh::{Dialect, SshClient};
 use crate::remote::{posix_quote, powershell_quote};
 use crate::stats::types::Turn;
 use crate::types::{
-    Msg, PiTreeNode, ProjectInfo, SessionMeta, SessionPage, SlashCommand, UsageSummary,
+    Msg, PiTreeNode, ProjectInfo, SessionMeta, SessionMsgPage, SessionPage, SlashCommand,
+    UsageSummary,
 };
 
 /// 远程会话源：每个方法 = 一条 ssh 命令 + 可选本地解析。
@@ -468,6 +470,61 @@ impl HostSource {
         }
         crate::agents::opencode::read_from_data(msgs, parts)
     }
+
+    /// 远程 opencode SQL 分页：与本地 [`crate::agents::opencode::read_page`] 同一套
+    /// 分页数学（[`page_from_desc_rows`]）+ 同一份 [`read_from_data`] 装配，只碰本页
+    /// 消息及其 parts 的行。游标无效回落尾页。
+    fn opencode_read_page(
+        &self,
+        path: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        let sid = crate::agents::opencode::session_id_of(path)?;
+        let sid_sql = sql_str(sid);
+        let fetch = limit.saturating_add(1);
+        let where_clause = match crate::agents::opencode::parse_msg_cursor(cursor.unwrap_or("")) {
+            None => format!("WHERE session_id = {sid_sql}"),
+            Some((t, id)) => format!(
+                "WHERE session_id = {sid_sql} AND (time_created < {t} OR (time_created = {t} AND id < {}))",
+                sql_str(id)
+            ),
+        };
+        // sqlite3 -json 零行时无输出 → sqlite() 报错；「翻到头」与「库暂不可读」都按
+        // 空页处理（后者下一次翻页自然重试），不给用户报错页。
+        let rows = match self.sqlite(&format!(
+            "SELECT id, data, time_created FROM message {where_clause} ORDER BY time_created DESC, id DESC LIMIT {fetch}"
+        )) {
+            Ok(rows) => rows,
+            Err(_) => Vec::new(),
+        };
+        let mut msgs: Vec<(String, Value, i64)> = Vec::new();
+        for row in &rows {
+            let mid = row_str(row, "id").unwrap_or("").to_string();
+            let data = row_str(row, "data").unwrap_or("");
+            let t = row_i64(row, "time_created");
+            let env = serde_json::from_str::<Value>(data).unwrap_or(Value::Null);
+            msgs.push((mid, env, t));
+        }
+        let (page_msgs, has_older, cursor) = crate::agents::opencode::page_from_desc_rows(msgs, limit);
+        let ids: Vec<String> = page_msgs.iter().map(|(id, _, _)| id.clone()).collect();
+        let mut parts: std::collections::HashMap<String, Vec<Value>> = Default::default();
+        if !ids.is_empty() {
+            let id_list = ids.iter().map(|id| sql_str(id)).collect::<Vec<_>>().join(",");
+            if let Ok(part_rows) = self.sqlite(&format!(
+                "SELECT message_id, data FROM part WHERE session_id = {sid_sql} AND message_id IN ({id_list}) ORDER BY time_created, id"
+            )) {
+                for row in part_rows {
+                    let mid = row_str(&row, "message_id").unwrap_or("").to_string();
+                    let data = row_str(&row, "data").unwrap_or("");
+                    if let Ok(v) = serde_json::from_str::<Value>(data) { parts.entry(mid).or_default().push(v); }
+                }
+            }
+        }
+        let mut messages = crate::agents::opencode::read_from_data(page_msgs, parts)?;
+        crate::agents::pagination::truncate_msg_payloads(&mut messages);
+        Ok(SessionMsgPage { messages, has_older, cursor })
+    }
 }
 
 /// SQL 字符串字面量（单引号转义 + 包裹）。
@@ -700,12 +757,98 @@ impl SessionSource for HostSource {
         self.stat_file(path).map(|(mt, _)| mt * 1000).unwrap_or(0)
     }
 
+    /// 远程单会话最近活动时间（毫秒）。文件型 = 远程文件 mtime；opencode =
+    /// 远端 sqlite 的 `session.time_updated`（一次 ssh sqlite3 往返）。
+    fn session_activity_mtime(&self, path: &str) -> u64 {
+        if self.is_opencode() {
+            let Ok(sid) = crate::agents::opencode::session_id_of(path) else {
+                return 0;
+            };
+            let sql = format!(
+                "SELECT time_updated FROM session WHERE id = {};",
+                sql_str(sid)
+            );
+            let Ok(rows) = self.sqlite(&sql) else {
+                return 0;
+            };
+            return rows
+                .first()
+                .and_then(|r| r.get("time_updated").and_then(|v| v.as_i64()))
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+        }
+        self.stat_file(path).map(|(mt, _)| mt * 1000).unwrap_or(0)
+    }
+
     fn read_session_at(&self, path: &str, _leaf_id: Option<&str>) -> Result<Vec<Msg>, String> {
         if self.is_opencode() { return self.opencode_read_session(path); }
         self.with_temp(path, |path, tmp| {
             let src = crate::agents::source(&self.agent)?;
             src.read_session(tmp.to_str().unwrap_or(path))
         })
+    }
+
+    /// 远程分页读取：与本地共享同一字节窗口引擎（`agents::pagination`），取字节这一层
+    /// 换成 ssh 窗口（`tail -c +N | head -c L`），避免整文件 cat/scp 中转。只有 POSIX
+    /// 文件型 + 已适配共享行解析的 agent（claude/codex/grok）走窗口路径；opencode 走
+    /// 远程 sqlite3 分页（与本地同一套分页数学）；其余回落全量读取（与旧行为一致），
+    /// 正确性优先。
+    fn read_session_page(
+        &self,
+        path: &str,
+        leaf_id: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        // 逐 agent 选共享行解析器（与本地同一份）；未适配的 agent 回落全量读取。
+        let fallback = || -> Result<SessionMsgPage, String> {
+            let messages = self.read_session_at(path, leaf_id)?;
+            Ok(SessionMsgPage { messages, has_older: false, cursor: None })
+        };
+        if self.is_opencode() {
+            return self.opencode_read_page(path, limit, cursor);
+        }
+        if self.is_win() || leaf_id.is_some() {
+            return fallback();
+        }
+        let (mtime_s, size) = self.stat_file(path)?;
+        let mtime_ms = mtime_s * 1000;
+        // ns 必须含主机 + agent：远程与本地、不同远程、不同 agent 的同路径互不污染。
+        let ns = format!("remote:{}:{}", self.client.target(), self.agent);
+        // ssh 通道按 UTF-8 文本回传（lossy）。窗口起点总是对齐到行边界（半行被丢弃），
+        // 保留部分都是完整行、合法 UTF-8，lossy 替换只发生在被丢弃的半行里。
+        let quoted = posix_quote(path);
+        let fetch = |start: u64, len: u64| -> Result<Vec<u8>, String> {
+            // tail -c +N 是 1-based；管道末段是 head，退出码 0（tail 的 SIGPIPE 不影响）。
+            let out = self.ssh(&format!(
+                "tail -c +{} {} 2>/dev/null | head -c {}",
+                start.saturating_add(1),
+                quoted,
+                len
+            ))?;
+            Ok(out.into_bytes())
+        };
+        match self.agent.as_str() {
+            "claude" => {
+                let mut parse = |lines: &[&str]| crate::agents::claude::parse_page_lines(lines);
+                pagination::read_page_with_cache(&ns, path, size, mtime_ms, limit, cursor, &mut parse, &fetch)
+            }
+            "codex" => {
+                let mut parse = |lines: &[&str]| crate::agents::codex::parse_page_lines(lines);
+                pagination::read_page_with_cache(&ns, path, size, mtime_ms, limit, cursor, &mut parse, &fetch)
+            }
+            "grok" => {
+                let fallback_model = crate::agents::grok::summary_model_for_updates(Path::new(path));
+                let mut parse = move |lines: &[&str]| {
+                    crate::agents::grok::grok_parse_updates_lines(
+                        lines.iter().copied(),
+                        fallback_model.clone(),
+                    )
+                };
+                pagination::read_page_with_cache(&ns, path, size, mtime_ms, limit, cursor, &mut parse, &fetch)
+            }
+            _ => fallback(),
+        }
     }
 
     fn session_tree(&self, _path: &str) -> Result<Vec<PiTreeNode>, String> { Err("远程主机不支持会话树".into()) }

@@ -3006,6 +3006,54 @@ mark.locate-hl {
   margin: 0 auto;
   padding: 0 22px;
 }
+
+/* 尾部优先分页：顶部「加载更早的消息」。容器常驻（按钮 v-if 消失时 0 高），
+   避免切换 display 改变列表相对滚动容器的偏移（listScrollMargin 挂载时量一次）。 */
+.chat-older-bar {
+  display: flex;
+  justify-content: center;
+}
+.chat-older-btn {
+  margin: 10px 0;
+  padding: 5px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-mute);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chat-older-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.chat-older-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* 超大消息折叠行：低调居中按钮，点击后走正常消息渲染分支。 */
+.huge-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px auto;
+  padding: 4px 16px;
+  border-radius: 999px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-mute);
+  font-size: 12px;
+  cursor: pointer;
+}
+.huge-fold:hover {
+  border-style: solid;
+  color: var(--text);
+}
+.huge-fold-chev {
+  width: 12px;
+  height: 12px;
+}
 /* 底部输入框（ChatComposer 的 .chat-composer）与消息列同宽同居中：相同的 max-width、
    margin auto，再加上组件里相同的 22px 横向 padding（两者都是 border-box），输入框和底部
    操作行因此始终与气泡内容左右对齐。放全局而非 scoped，是为了和 .chat-inner 单一来源同处维护。 */
@@ -9813,7 +9861,48 @@ body.is-tab-reordering * {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  /* 高度可拉伸：超出 max-height 时内部滚动（max-height 由拖拽手柄设置） */
+  overflow-y: auto;
 }
+/* 拖拽排序：手柄 + pointer 幽灵行跟手（WKWebView 的原生拖放拦截会吞 HTML5 drop 事件） */
+.sidebar-watch-row.dragging { opacity: 0.35; }
+.sidebar-watch-ghost {
+  position: fixed;
+  z-index: 999;
+  margin: 0;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  /* transform 走合成层：拖拽期间不触发布局/重绘，跟手零卡顿 */
+  will-change: transform;
+  backface-visibility: hidden;
+}
+.sidebar-watch-grip {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 12px;
+  color: var(--text-mute);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.sidebar-watch-grip:active { cursor: grabbing; }
+.sidebar-watch-grip svg { width: 12px; height: 12px; }
+.sidebar-watch-row:hover .sidebar-watch-grip { color: var(--text-dim); }
+.sidebar-watch-resize {
+  height: 6px;
+  margin: 4px -10px 0;
+  cursor: ns-resize;
+  border-top: 1px dashed var(--border);
+}
+.sidebar-watch-resize:hover { border-top-color: var(--border-strong); }
 .sidebar-watch-row {
   display: flex;
   align-items: center;

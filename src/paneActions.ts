@@ -61,6 +61,10 @@ export interface PaneActions {
   restore: (item: TrashItem) => void
   openSessionStats: () => void
   switchPiLeaf: (leafId: string) => void
+  /** 只读会话向上翻页：加载更早的一批消息（尾部优先分页）。 */
+  loadOlderMessages: (tab: ViewTab) => void
+  /** ChatView 头部星标：关注 / 取消关注该会话（agent 用 tab 实际展示的 agent）。 */
+  toggleWatchSession: (agent: Agent, s: SessionMeta) => void
   reveal: (path: string) => void
   // —— SessionsView（项目主页 / 会话列表）——
   chatFromList: (s: SessionMeta) => void

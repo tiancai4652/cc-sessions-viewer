@@ -31,8 +31,8 @@ static SEARCH_POOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
 use crate::agent_command::AgentCommand;
 use crate::stats::types::Turn;
 use crate::types::{
-    AgentStats, DailyActivity, Msg, PiTreeNode, ProjectInfo, ProjectStats, SearchHit, SessionMeta, SessionPage,
-    UsageSummary,
+    AgentStats, DailyActivity, Msg, PiTreeNode, ProjectInfo, ProjectStats, SearchHit, SessionMeta, SessionMsgPage,
+    SessionPage, UsageSummary,
 };
 use crate::util::yyyymmdd_local;
 
@@ -106,6 +106,7 @@ pub mod codex;
 pub mod grok;
 pub mod kimi;
 pub mod opencode;
+pub mod pagination;
 pub mod pi;
 
 /// A session's on-disk storage boundary.
@@ -245,6 +246,29 @@ pub trait SessionSource: Send + Sync {
 
     /// 解析一个 JSONL 文件并返回标准 `Msg[]`（前端只认这一个形状）。
     fn read_session(&self, path: &str) -> Result<Vec<Msg>, String>;
+
+    /// 分页读取（尾部优先 + 向上翻页）：打开会话只解析文件尾部 ~`limit` 条消息，
+    /// 打开速度与文件大小解耦。`cursor` 对调用方不透明 —— 首次传 `None`（取尾部），
+    /// 之后把上一页返回的 `cursor` 原样传回即可取更早的一批；`has_older=false`
+    /// 表示已到文件开头。
+    ///
+    /// 默认实现退回全量 [`SessionSource::read_session_at`]（行为与旧 read_session
+    /// 完全一致，cursor 一律返回 None）：尚未适配字节窗口的 agent（pi / 远程
+    /// Windows 等）零改动保持正确性；已适配的 agent 重写它以获得 O(页大小) 的读取。
+    fn read_session_page(
+        &self,
+        path: &str,
+        leaf_id: Option<&str>,
+        _limit: usize,
+        _cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        let msgs = self.read_session_at(path, leaf_id)?;
+        Ok(SessionMsgPage {
+            messages: msgs,
+            has_older: false,
+            cursor: None,
+        })
+    }
 
     /// Read a read-only lineage ending at an explicit entry. Agents without
     /// tree locations retain their historical reader behavior.
@@ -505,6 +529,15 @@ pub trait SessionSource: Send + Sync {
     /// 库文件的 mtime。
     fn source_mtime(&self, path: &str) -> u64 {
         mtime_of(path)
+    }
+
+    /// 单会话最近活动时间（毫秒 epoch；0 = 未知）。关注列表状态兜底轮询用：
+    /// hook 信号缺失时（会话启动早于装 hook / 远程主机无 hook），
+    /// 前端用「transcript 近期有写入」推断 working。
+    /// 文件型默认 = [`SessionSource::source_mtime`]（文件自身 mtime）；
+    /// 库型 agent（opencode）重写成会话行的 `time_updated`。
+    fn session_activity_mtime(&self, path: &str) -> u64 {
+        self.source_mtime(path)
     }
 
     /// 全文搜索预筛：会话原始数据里是否包含 `q_lower`（ASCII 大小写不敏感）。

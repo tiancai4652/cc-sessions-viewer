@@ -48,7 +48,8 @@ use std::path::{Path, PathBuf};
 use crate::agent_command::AgentCommand;
 use crate::types::{
     AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, FileTreeEntry, Msg, PiTreeNode, ProjectInfo,
-    RemoteDirEntry, SearchHit, SessionPage, TextFileContent, TrashItem, TrayStats, UsageSummary,
+    RemoteDirEntry, SearchHit, SessionMsgPage, SessionPage, TextFileContent, TrashItem, TrayStats,
+    UsageSummary,
 };
 #[allow(unused_imports)]
 use tauri::{Emitter, Manager};
@@ -327,6 +328,41 @@ fn read_session(
     host: Option<String>,
 ) -> Result<Vec<Msg>, String> {
     remote::resolve_source(host.as_deref(), &agent)?.read_session_at(&path, leaf_id.as_deref())
+}
+
+/// 单会话最近活动时间（毫秒 epoch；0 = 未知/不可达）。关注列表状态兜底轮询：
+/// hook 信号缺失时（会话启动早于装 hook / 远程主机无 hook），前端用
+/// 「transcript 近期有写入」推断 working，而不是永远显示空闲。
+#[tauri::command]
+fn session_file_mtime(agent: String, path: String, host: Option<String>) -> u64 {
+    remote::resolve_source(host.as_deref(), &agent)
+        .map(|src| src.session_activity_mtime(&path))
+        .unwrap_or(0)
+}
+
+/// 尾部优先分页读取：首次调用只解析文件尾部 ~`limit` 条消息；`cursor` 传上一页
+/// 返回值即可向文件头部方向翻页。打开速度与文件大小解耦（详见 agents/pagination.rs）。
+#[tauri::command]
+fn read_session_page(
+    agent: String,
+    path: String,
+    leaf_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    host: Option<String>,
+) -> Result<SessionMsgPage, String> {
+    let limit = limit
+        .unwrap_or(agents::pagination::PAGE_LIMIT_DEFAULT)
+        .clamp(
+            agents::pagination::PAGE_LIMIT_MIN,
+            agents::pagination::PAGE_LIMIT_MAX,
+        );
+    remote::resolve_source(host.as_deref(), &agent)?.read_session_page(
+        &path,
+        leaf_id.as_deref(),
+        limit,
+        cursor.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -2877,6 +2913,8 @@ pub fn run() {
             list_projects,
             list_sessions,
             read_session,
+            read_session_page,
+            session_file_mtime,
             session_tree,
             session_export_json,
             remote::host_list,

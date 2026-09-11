@@ -13,6 +13,8 @@ import { highlightAllCodeBlocks, rehighlightAllCodeBlocks } from '../shikiHighli
 import { decorateCodeBlocks } from '../codeCopy'
 import { theme, showToolCalls, showChatRail, chatRailCount } from '../settings'
 import { t } from '../i18n'
+import { activeHostId } from '../hostState'
+import { isWatched, watchedSessions, MAX_WATCHED_SESSIONS } from '../sessionWatch'
 import ToolResult from '../components/ToolResult.vue'
 import CollapsibleBox from '../components/CollapsibleBox.vue'
 import ContextWindowCard from '../components/ContextWindowCard.vue'
@@ -61,11 +63,12 @@ import {
   IconWrench,
   IconChat,
   IconReader,
-  IconStop,
-  IconImageOff,
-  fileIconFor,
-  agentIcons,
-} from '../components/icons'
+   IconStop,
+   IconImageOff,
+   IconStar,
+   fileIconFor,
+   agentIcons,
+ } from '../components/icons'
 import ChatComposer from '../components/ChatComposer.vue'
 import ChatPermissionPrompt from '../components/ChatPermissionPrompt.vue'
 import ChatQuestionPrompt from '../components/ChatQuestionPrompt.vue'
@@ -120,6 +123,10 @@ const props = defineProps<{
   /** Pi's parent-linked transcript tree, supplied for read-only sessions. */
   piTree?: PiTreeNode[] | null
   piLeafId?: string | null
+  /** 尾部优先分页：还有更早的消息未加载（顶部显示「加载更早的消息」按钮）。 */
+  hasOlder?: boolean
+  /** 更早的一批正在加载（按钮转为加载态并禁用）。 */
+  loadingOlder?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -147,11 +154,23 @@ const emit = defineEmits<{
    *  topbar + chat-head 两排 icon-only 按钮重叠的扫描负担。 */
   openSessionStats: []
   piLeafChange: [leafId: string]
+  /** 顶部「加载更早的消息」：向上翻一页（父组件 prepend 后回调 onOlderLoaded 锚定滚动）。 */
+  loadOlder: []
+  /** 头部星标：关注 / 取消关注当前会话（与列表同款逻辑，App.vue 落 toggleWatch）。 */
+  toggleWatch: []
   archive: []
   /** 头部星标：把当前会话收藏 / 取消收藏到「Views」历史。 */
 }>()
 
 const pa = inject(PaneActionsKey)!
+
+// —— 关注 / 取消关注（PRD 20260910-7：不必先去会话列表再点关注）——
+const sessionWatched = computed(() =>
+  !!props.session?.path && isWatched(props.agent, props.session.path, activeHostId.value),
+)
+const watchToggleDisabled = computed(
+  () => !sessionWatched.value && watchedSessions.value.length >= MAX_WATCHED_SESSIONS,
+)
 
 // GUI live chat 的全局停止快捷键：监听 ChatView 本身，避免依赖输入框是否实际收到 keydown。
 // 与底部停止按钮共用 interruptChat，非 GUI/read-only 视图不会生效。
@@ -1467,10 +1486,92 @@ watch(
   () => props.session?.path,
   () => {
     newCount.value = 0
+    hugeOpen.clear()
   },
 )
 
-defineExpose({ flashMessage, onLiveAppend })
+// ==================== 尾部优先分页：顶部「加载更早的消息」+ 滚动锚定 ====================
+//
+// 打开大会话只加载尾部一页（~200 条）；用户滚到顶点按钮再取更早的一批 prepend 进来。
+// prepend 的滚动锚定用「距底距离不变」法：视口下方内容不变（新内容都在上方），
+// 保持 scrollBottom 不动 = 原内容留在原地；随后短暂 rAF 循环吸收虚拟器对新增头部行
+// 的异步测高漂移，用户一滚动立即放手（与 pinToBottomFor 同一策略）。
+let olderAnchor: { top: number; height: number } | null = null
+/** 父组件在真正 prepend 前一刻调用：此时抓的快照才不会因慢加载期间用户滚动而过期。 */
+function onOlderLoadStart() {
+  const el = scrollEl.value
+  olderAnchor = el ? { top: el.scrollTop, height: el.scrollHeight } : null
+}
+function onLoadOlderClick() {
+  onOlderLoadStart()
+  emit('loadOlder')
+}
+function onOlderLoaded(addedCount: number) {
+  const anchor = olderAnchor
+  olderAnchor = null
+  const el = scrollEl.value
+  if (addedCount <= 0 || !anchor || !el) return
+  el.scrollTop = el.scrollHeight - (anchor.height - anchor.top)
+  if (pinRAF) cancelAnimationFrame(pinRAF)
+  let lastHeight = el.scrollHeight
+  let frames = 0
+  const release = () => {
+    if (pinRAF) cancelAnimationFrame(pinRAF)
+    pinRAF = 0
+    el.removeEventListener('wheel', release)
+    el.removeEventListener('touchmove', release)
+  }
+  const settle = () => {
+    const e = scrollEl.value
+    if (!e || frames++ > 30) {
+      release()
+      return
+    }
+    const delta = e.scrollHeight - lastHeight
+    if (delta !== 0) {
+      e.scrollTop += delta
+      lastHeight = e.scrollHeight
+    }
+    pinRAF = requestAnimationFrame(settle)
+  }
+  el.addEventListener('wheel', release, { passive: true })
+  el.addEventListener('touchmove', release, { passive: true })
+  pinRAF = requestAnimationFrame(settle)
+}
+
+// ==================== 超大消息折叠 ====================
+//
+// 后端已把单块载荷截断到 256KB（block.truncated）；这里再把「大消息」整体折叠成一行，
+// 避免一次性渲染几十万字符（markdown / shiki / mermaid 都贵）。展开后正常渲染全部内容。
+// live GUI chat 不折叠（流式输出中途折叠会打断阅读）。
+const HUGE_MSG_BYTES = 96 * 1024
+const hugeOpen = reactive(new Set<string>())
+function msgPayloadBytes(m: Msg): number {
+  let n = 0
+  for (const b of m.blocks) {
+    n += b.text?.length ?? 0
+    n += b.toolInput?.length ?? 0
+  }
+  return n
+}
+function rowHuge(m: Msg): boolean {
+  if (props.liveSession) return false
+  return m.blocks.some(b => b.truncated) || msgPayloadBytes(m) > HUGE_MSG_BYTES
+}
+function hugeKey(m: Msg, mi: number): string {
+  return m.uuid ?? `idx-${mi}`
+}
+function isHugeOpen(m: Msg, mi: number): boolean {
+  return hugeOpen.has(hugeKey(m, mi))
+}
+function markHugeOpen(m: Msg, mi: number): void {
+  hugeOpen.add(hugeKey(m, mi))
+}
+function hugeFoldLabel(m: Msg): string {
+  return t('chat.hugeFold', { kb: Math.max(1, Math.round(msgPayloadBytes(m) / 1024)) })
+}
+
+defineExpose({ flashMessage, onLiveAppend, onOlderLoadStart, onOlderLoaded })
 
 // 到顶 / 到底时分别隐藏对应方向的 FAB，留一点 8px 阈值避免抖动
 const atTop = ref(true)
@@ -2008,6 +2109,19 @@ watch(theme, () => {
   })
 })
 
+// 顶部「加载更早的消息」bar 的按钮出现/消失（如 session:reset 重载后 hasOlder 变化）
+// 会改变列表相对滚动容器的偏移（bar 容器常驻但按钮 v-if，listScrollMargin 只量一次）
+// → 变化后重测，否则虚拟行 translateY 整体错位一个 bar 高。
+watch(
+  () => props.hasOlder,
+  () => {
+    nextTick(() => {
+      measureListMargin()
+      if (shouldVirtualize.value) rowVirtualizer.value.measure()
+    })
+  },
+)
+
 onMounted(() => {
   setSearchNavigator(navigateMatches)
   document.addEventListener('click', onDocClick)
@@ -2317,6 +2431,16 @@ function onDocClick(e: MouseEvent) {
     >
       <IconChart />
     </button>
+    <button
+      v-if="!trashed && session?.path"
+      class="icon-btn session-watch-btn"
+      :class="{ active: sessionWatched }"
+      :disabled="watchToggleDisabled"
+      v-tooltip="sessionWatched ? t('watch.action.unfollow') : t('watch.action.follow')"
+      @click="$emit('toggleWatch')"
+    >
+      <IconStar />
+    </button>
     <div ref="locateMenuEl" class="locate-menu-wrap">
       <button
         class="icon-btn"
@@ -2479,6 +2603,18 @@ function onDocClick(e: MouseEvent) {
     <div class="chat-main">
       <div ref="scrollEl" class="chat-scroll" :class="{ 'has-composer': !!liveSession }">
         <div ref="innerEl" class="chat-inner">
+      <!-- 尾部优先分页：还有更早的消息未加载时显示翻页按钮。容器常驻（空时 0 高），
+           避免 v-if 切换改变列表相对滚动容器的偏移（listScrollMargin 只在挂载时量一次）。 -->
+      <div class="chat-older-bar">
+        <button
+          v-if="hasOlder"
+          class="chat-older-btn"
+          :disabled="loadingOlder"
+          @click="onLoadOlderClick"
+        >
+          {{ loadingOlder ? t('chat.loadingOlder') : t('chat.loadOlder') }}
+        </button>
+      </div>
       <!-- 虚拟滚动列表：只有可见窗口 + overscan 的行真正挂 DOM。外层 .chat-vlist 撑满整段
            虚拟总高（滚动条几何）；每个 .msg-vrow 绝对定位到自己的 translateY,并绑 measureRow
            动态测高。内层用单元素 v-for 把当前行的消息重新命名回 `m`,行体保持原样。 -->
@@ -2513,9 +2649,21 @@ function onDocClick(e: MouseEvent) {
         @mouseenter="hoveredKey = msgKey(m, vr.index)"
         @mouseleave="hoveredKey === msgKey(m, vr.index) && (hoveredKey = null)"
       >
+        <!-- 超大消息折叠：后端截断标记 / 载荷超阈值的消息先折叠成一行，点击才渲染正文。
+             作为分支链的第一环，展开后走原有渲染分支。 -->
+        <button
+          v-if="rowHuge(m) && !isHugeOpen(m, vr.index)"
+          class="huge-fold"
+          type="button"
+          @click="markHugeOpen(m, vr.index)"
+        >
+          <IconChevronRight class="huge-fold-chev" />
+          <span>{{ hugeFoldLabel(m) }}</span>
+        </button>
+
         <!-- /context 的可视化面板：放在最前，无论它来自 live 的 assistant 消息还是离线回看的
              command-output 落盘记录，都升级成可折叠卡片（而非灰泡里的原始 markdown 表 / 命令输出框）。 -->
-        <ContextWindowCard v-if="contextUsageOf(m)" :usage="contextUsageOf(m)!" />
+        <ContextWindowCard v-else-if="contextUsageOf(m)" :usage="contextUsageOf(m)!" />
 
         <!-- System events (e.g. /rename) render as a small centered line,
              not a "Me" bubble — they're meta facts, not user prose. -->

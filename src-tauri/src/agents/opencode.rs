@@ -40,7 +40,9 @@ use super::SessionSource;
 use crate::agent_command::AgentCommand;
 use crate::stats::shell::{extract_first_command, extract_mcp_server};
 use crate::stats::types::{CallRecord, Turn};
-use crate::types::{Block, Msg, ProjectInfo, SessionMeta, SessionPage, UsageSummary};
+use crate::types::{
+    Block, Msg, ProjectInfo, SessionMeta, SessionMsgPage, SessionPage, UsageSummary,
+};
 use crate::util::{
     format_iso8601_utc, home, mtime_millis, now_millis, parse_unified_diff, text_block,
     validate_rename_name,
@@ -92,6 +94,22 @@ pub(crate) fn session_id_of(path: &str) -> Result<&str, String> {
     path.strip_prefix(VPATH_PREFIX)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Not an opencode session path: {path}"))
+}
+
+/// 单会话最近活动时间（毫秒 epoch）—— `session.time_updated`，任何 turn 落库
+/// / 改标题都会 bump。关注状态兜底轮询用（库型源没有文件 mtime 可依赖）。
+/// 会话不存在 / 库打不开（含远程）→ None。
+pub(crate) fn session_time_updated(path: &str) -> Option<u64> {
+    let sid = session_id_of(path).ok()?;
+    let conn = open_db().ok()?;
+    let v: i64 = conn
+        .query_row(
+            "SELECT time_updated FROM session WHERE id = ?1",
+            params![sid],
+            |r| r.get(0),
+        )
+        .ok()?;
+    Some(v.max(0) as u64)
 }
 
 fn db_err(e: rusqlite::Error) -> String {
@@ -850,6 +868,149 @@ fn read(conn: &Connection, sid: &str) -> Result<Vec<Msg>, String> {
     read_from_data(messages, parts)
 }
 
+// ── SQL 分页读取（尾部优先）────────────────────────────────────────────
+//
+// opencode 的会话数据在 SQLite 里（message/part 行），字节窗口引擎用不上；
+// 分页 = 按 (session_id, time_created, id) 索引（建库自带）倒序取 limit+1 条：
+// 尾页即「最后 limit 条消息」，多出的那条只用来判定 has_older 后丢弃（下一页
+// 按游标会完整取回，跨页不重不漏）。只碰本页消息及其 parts 的行，几百 MB 的
+// 大会话翻页也是 O(页大小)。
+// 页内状态取舍与其它 agent 的分页一致：跨消息合并（@file 注入剥离、系统块拆分
+// 等）在页窗口内生效；跨页上下文依赖由全量 read 兜底的场景（搜索/统计）不走此路。
+
+/// 分页游标：`opmsg:<time_created_ms>:<message_id>`，指向「当前页最老一条消息」，
+/// 下一页取严格早于它的消息。对前端不透明，原样传回即可。
+pub(crate) fn format_msg_cursor(time_created: i64, message_id: &str) -> String {
+    format!("opmsg:{time_created}:{message_id}")
+}
+
+/// 游标解析失败一律返回 None → 回落尾页（宁可重读，不可给出错页）。
+pub(crate) fn parse_msg_cursor(cursor: &str) -> Option<(i64, &str)> {
+    let rest = cursor.strip_prefix("opmsg:")?;
+    let (t, id) = rest.split_once(':')?;
+    Some((t.parse::<i64>().ok()?, id))
+}
+
+/// 把倒序取回的 message 行（最多 limit+1 条）切成一页：返回页内消息（时间正序，
+/// 直接喂 [`read_from_data`]）、has_older、下一页游标。本地与远程共用这同一份
+/// 分页数学，保证两侧翻页行为完全一致。
+pub(crate) fn page_from_desc_rows(
+    mut rows_desc: Vec<(String, Value, i64)>,
+    limit: usize,
+) -> (Vec<(String, Value, i64)>, bool, Option<String>) {
+    let has_older = rows_desc.len() > limit;
+    if has_older {
+        rows_desc.truncate(limit);
+    }
+    let cursor = if has_older {
+        match rows_desc.last() {
+            Some((id, _, t)) => Some(format_msg_cursor(*t, id)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    rows_desc.reverse();
+    (rows_desc, has_older, cursor)
+}
+
+/// 只加载本页消息的 parts（按 message_id IN 走 `part_message_id_id_idx`），
+/// 输出形状与 [`load_parts`] 一致，直接喂 [`read_from_data`]。
+fn load_parts_for_messages(
+    conn: &Connection,
+    sid: &str,
+    message_ids: &[String],
+) -> Result<HashMap<String, Vec<Value>>, String> {
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(message_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT message_id, data FROM part WHERE session_id = ?1 AND message_id IN ({placeholders}) ORDER BY time_created, id"
+    );
+    let mut bind: Vec<&str> = vec![sid];
+    bind.extend(message_ids.iter().map(String::as_str));
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(db_err)?;
+    let mut map: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in rows {
+        let (mid, data) = row.map_err(db_err)?;
+        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+            map.entry(mid).or_default().push(v);
+        }
+    }
+    Ok(map)
+}
+
+/// 本地 SQL 分页读取。游标无效（含 None）一律回落尾页；不额外做页缓存 ——
+/// 索引点查本身就是 O(页大小)，库连接又是进程内复用的。
+pub(crate) fn read_page(
+    conn: &Connection,
+    sid: &str,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<SessionMsgPage, String> {
+    let fetch = limit.saturating_add(1) as i64;
+    let rows_desc: Vec<(String, Value, i64)> = match cursor.and_then(parse_msg_cursor) {
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, data, time_created FROM message WHERE session_id = ?1 \
+                     ORDER BY time_created DESC, id DESC LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![sid, fetch], message_row)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        }
+        Some((t, id)) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, data, time_created FROM message WHERE session_id = ?1 \
+                     AND (time_created < ?2 OR (time_created = ?2 AND id < ?3)) \
+                     ORDER BY time_created DESC, id DESC LIMIT ?4",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![sid, t, id, fetch], message_row)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        }
+    };
+    let (page_msgs, has_older, cursor) = page_from_desc_rows(rows_desc, limit);
+    let ids: Vec<String> = page_msgs.iter().map(|(id, _, _)| id.clone()).collect();
+    let parts = load_parts_for_messages(conn, sid, &ids)?;
+    let mut messages = read_from_data(page_msgs, parts)?;
+    crate::agents::pagination::truncate_msg_payloads(&mut messages);
+    Ok(SessionMsgPage {
+        messages,
+        has_older,
+        cursor,
+    })
+}
+
+/// message 行 → read_from_data 的输入三元组（坏 data 按空对象处理，与远程一致）。
+fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Value, i64)> {
+    let data: String = r.get(1)?;
+    Ok((
+        r.get::<_, String>(0)?,
+        serde_json::from_str::<Value>(&data).unwrap_or(Value::Null),
+        r.get::<_, i64>(2)?,
+    ))
+}
+
 /// 从已加载的 message / part 数据组装 Msg[]。**不依赖 rusqlite** —— 本地从
 /// `open_db()` 查、远程从 sqlite3 CLI 结果解析后，都喂给这一个函数，保证
 /// 本地与远程渲染完全一致。
@@ -1394,6 +1555,27 @@ impl SessionSource for OpencodeSource {
         let sid = session_id_of(path)?;
         let conn = open_db()?;
         read(&conn, sid)
+    }
+
+    /// 尾部优先 SQL 分页：走 (session_id, time_created, id) 索引只取本页，
+    /// 打开速度与库大小解耦。与全量 read 共用 [`read_from_data`] 同一份装配。
+    fn read_session_page(
+        &self,
+        path: &str,
+        _leaf_id: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        let sid = session_id_of(path)?;
+        let conn = open_db()?;
+        read_page(&conn, sid, limit, cursor)
+    }
+
+    /// 库型源没有文件 mtime：单会话活动时间 = `session.time_updated`（毫秒）。
+    /// 与 [`Self::source_mtime`]（整个库文件的 mtime，作为缓存锚点）分开 ——
+    /// 这里要求**按会话**精确，避免同库其他会话的活动污染本会话的运行状态。
+    fn session_activity_mtime(&self, path: &str) -> u64 {
+        session_time_updated(path).unwrap_or(0)
     }
 
     fn rename_session(&self, path: &Path, name: &str) -> Result<(), String> {
@@ -2167,5 +2349,118 @@ mod tests {
             })),
             Some("data:image/jpeg;base64,BB".to_string())
         );
+    }
+
+    // ── SQL 分页（尾部优先）与全量读取的一致性 ──
+
+    /// 交错 user/assistant 的 n 条消息，每条一个 text part，正文 `body-{i}`。
+    fn seed_paging_session(conn: &Connection, sid: &str, n: usize) {
+        for i in 0..n {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            insert_msg(
+                conn,
+                sid,
+                &format!("msg_{i:04}"),
+                1000 + i as i64,
+                &serde_json::json!({"role": role, "time": {"created": 1000 + i as i64}}),
+            );
+            insert_part(
+                conn,
+                sid,
+                &format!("msg_{i:04}"),
+                &format!("prt_{i:04}"),
+                1000 + i as i64,
+                &serde_json::json!({"type": "text", "text": format!("body-{i}")}),
+            );
+        }
+    }
+
+    fn first_text(m: &Msg) -> String {
+        m.blocks.iter().find_map(|b| b.text.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn opencode_paged_read_matches_full_read_across_pages() {
+        let conn = test_db();
+        seed_paging_session(&conn, "ses_pg", 250);
+        let full = read(&conn, "ses_pg").unwrap();
+        assert_eq!(full.len(), 250);
+        // 逐页向文件头部方向翻，拼出完整消息流（页是尾部优先收集的 → 反转拼接）。
+        let mut collected: Vec<Vec<Msg>> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = read_page(&conn, "ses_pg", 80, cursor.as_deref()).unwrap();
+            assert!(!page.messages.is_empty());
+            pages += 1;
+            let done = !page.has_older;
+            collected.push(page.messages);
+            if done {
+                assert!(page.cursor.is_none());
+                break;
+            }
+            cursor = page.cursor;
+            assert!(pages < 10, "翻页应在有限步内收敛");
+        }
+        let paged: Vec<Msg> = collected.into_iter().rev().flatten().collect();
+        assert_eq!(paged.len(), full.len(), "翻页拼接应与全量读取条数一致");
+        for (a, b) in paged.iter().zip(full.iter()) {
+            assert_eq!(a.role, b.role);
+            assert_eq!(first_text(a), first_text(b), "翻页拼接内容应与全量一致");
+        }
+    }
+
+    #[test]
+    fn opencode_tail_page_reports_older_and_cursor_lands_on_page_head() {
+        let conn = test_db();
+        seed_paging_session(&conn, "ses_tail", 30);
+        let page = read_page(&conn, "ses_tail", 10, None).unwrap();
+        assert!(page.has_older);
+        assert_eq!(page.messages.len(), 10);
+        assert_eq!(first_text(&page.messages[0]), "body-20");
+        let (t, id) = parse_msg_cursor(page.cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(id, "msg_0020");
+        assert_eq!(t, 1020);
+        // 小会话一页装下：无更早、无游标。
+        let small = read_page(&conn, "ses_tail", 100, None).unwrap();
+        assert!(!small.has_older);
+        assert!(small.cursor.is_none());
+        assert_eq!(small.messages.len(), 30);
+    }
+
+    #[test]
+    fn opencode_invalid_cursor_falls_back_to_tail() {
+        let conn = test_db();
+        seed_paging_session(&conn, "ses_cur", 5);
+        for bad in ["opmsg:garbage", "bytes:123", "opmsg:"] {
+            let page = read_page(&conn, "ses_cur", 3, Some(bad)).unwrap();
+            assert_eq!(page.messages.len(), 3);
+            assert_eq!(first_text(&page.messages[0]), "body-2");
+        }
+    }
+
+    #[test]
+    fn page_from_desc_rows_truncates_extra_and_formats_cursor() {
+        // 倒序行（新→旧）：msg_5..msg_1，limit=3 → 页 = 5/4/3，游标落在 msg_2。
+        let rows: Vec<(String, Value, i64)> = (1..=5i64)
+            .rev()
+            .map(|i| (format!("msg_{i}"), serde_json::json!({"i": i}), 1000 + i))
+            .collect();
+        let (page, has_older, cursor) = page_from_desc_rows(rows, 3);
+        assert!(has_older);
+        let ids: Vec<String> = page.iter().map(|(id, _, _)| id.clone()).collect();
+        assert_eq!(ids, vec!["msg_3", "msg_4", "msg_5"], "反转后应为时间正序");
+        // 游标 = 页内最老一条（msg_3）；被丢弃的 msg_2 由下一页按「严格早于 msg_3」完整取回。
+        assert_eq!(cursor.as_deref(), Some("opmsg:1003:msg_3"));
+        assert_eq!(parse_msg_cursor(&cursor.unwrap()).unwrap(), (1003, "msg_3"));
+        // 恰好 limit 条 → 到头，无游标。
+        let rows: Vec<(String, Value, i64)> = (1..=4i64)
+            .rev()
+            .map(|i| (format!("msg_{i}"), serde_json::json!({"i": i}), 1000 + i))
+            .collect();
+        let (page, has_older, cursor) = page_from_desc_rows(rows, 4);
+        assert!(!has_older);
+        assert!(cursor.is_none());
+        assert_eq!(page.len(), 4);
     }
 }

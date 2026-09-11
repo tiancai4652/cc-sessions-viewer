@@ -13,6 +13,41 @@
 
 ## 决策记录
 
+### 2026-09-11 · opencode 接入 SQL 分页（用户主力 agent，本地+远程）
+
+- 背景：分页字节窗口引擎只覆盖文件型 JSONL（claude/codex/grok）；opencode 数据在 SQLite（message/part 行），用户反馈它才是主力 agent，要求接入。
+- 选项：A. 只做本地 B. 本地 + 远程统一
+- 推荐：B（远程 `client.sqlite` 与本地 rusqlite 都有现成通路，共用同一份分页数学与装配函数，边际成本低）→ ✅ 按 B 执行。
+- 方案：游标 `opmsg:<time_created_ms>:<message_id>`（对前端不透明）；查询走建库自带的 `message_session_time_created_id_idx`，倒序取 limit+1 条（多出的一条只做 has_older 判定后丢弃，下一页按「严格早于页内最老一条」取回，不重不漏）；parts 按 `message_id IN (本页)` 只取本页；本地/远程共用 `page_from_desc_rows` + `read_from_data`；载荷截断照其它 agent。**不做页缓存** —— 索引点查本身 O(页大小)，真实库 EXPLAIN 命中索引、页查询 ~5-9ms。
+- 已知取舍：远程 sqlite3 -json 零行时无输出（区分不了「翻到头」与「库暂不可读」），一律按空页处理，下一次翻页自然重试。
+- 结果：✅ `cargo test` 504（新增 4 个单测：翻页与全量一致 / 游标落点 / 坏游标回退 / 边界数学）；pi/agy/kimi 仍走回退全量（正确性不受影响，待用户需要时再接）。
+
+### 2026-09-11 · needs/20260910 实现决策（工程师落地）
+
+- 背景：9 个工作项进入实现。子代理连续撞平台限流，改由主会话直接实施；盘点发现**批次 1（Rust 分页）在前一会话已部分落地**（pagination.rs + claude/codex/grok/远程 host_source 适配 + 单测），本次修复其两处错贴补丁（`collected.into_iter()...` 误入 claude.rs discover_session_companions / codex.rs chat_slash_commands，正确归宿是两个分页一致性测试 helper），并补齐前端全链路。
+- **会话读取性能**：Rust 分页引擎（字节窗口 + 行对齐 + 游标 `bytes:<offset>` + (path,mtime,size) 指纹缓存 LRU + 256KB 载荷截断 `truncate_msg_payloads`）复用现状；前端新增 `read_session_page` command / `api.readSessionPage` / `SessionMsgPage` 类型，`loadSessionTab` 非 pi agent 改走分页（pi 树语义保持全量），ChatView 顶部常驻零高 older-bar（v-if 会改变 listScrollMargin 实测偏移，故容器常驻）+「距底距离不变」prepend 锚定 + rAF 吸收虚拟器异步测高；窗口聚焦时对分页 tab 跳过整段重读（增量交给 session:append 事件）；行级超大消息折叠（`block.truncated` 或载荷 >96KB，live chat 不折叠）。GUI chat 预载与恢复 tab 仍走全量 read（不在本次范围）。
+- **关注状态兜底**：新 command `session_file_mtime`（trait `session_activity_mtime` 默认= source_mtime；opencode 本地查 `session.time_updated`（rusqlite）、远程走 ssh `sqlite3`；文件型=文件 mtime）。前端 5s 轮询：mtime=0（不可达）不动状态；15s 内有写入 → working（可覆盖 idle/unknown/过期 done/failed/blocked）；写入停止仅回落「兜底自己置的 working」，hook/GUI chat 权威状态永不下调。顺带解决远程关注项永远 unknown。
+- **关注项打开必达**：根因 = `openOrFocusTui` 首行 `if (!cwd) return` 静默返回（terminals.ts），项目列表对不上（旧版关注项 projectKey 等）时用户落在空会话列表。修复：本机关注项已有 view tab（只读/GUI chat）或 cwd 未知 → 走 `openChat`（聚焦已有 tab / 直达内容页）；cwd 已知无 tab → 原 resume 终端语义。
+- **零新依赖**：剪贴板 navigator.clipboard；Finder = 既有 `reveal_in_finder`；拖拽排序 = HTML5 DnD（drop 事件才 getData）；面板拉伸 = pointer 事件。
+- 关注顺序持久化 `sessionWatch:order:v1`（未拖过回落 createdAt 倒序，新关注项插最前）；面板高度 `watch.panelHeight`。
+- 结果：✅ `cargo test` 500 + `npm run build` + `npm run test:run` 1032 全绿；未重打包，等用户验收。
+
+### 2026-09-10 · needs/20260910 迭代范围与口径
+
+- 背景：用户验收 needs/20260902 后提出 10 条新需求（needs/20260910），按三角色模式落地。PM 摸底根因后逐条给口径，用户确认两点：⑥「项目」= 关注列表会话条目本身（拖拽排序）；⑩ 场景 = 本机 opencode 会话。
+- 原始 10 条合并为 9 个工作项（①② 同根因：`read_session` 全量一次性解析）：
+  1. 会话读取性能：尾部优先分页（~200 条/批）+ 解析缓存（path+mtime+size 失效）+ 超大单条消息截断折叠；保持 watch_session 实时追加行为
+  2. 关注状态修复：hook 信号优先 + 文件活动兜底（近 15s 有写入 = working），本地/远程统一
+  3. 关注项打开必达：优先聚焦已有 tab，失败回落 ChatView，绝不落会话列表；排查 opencode `openOrFocusTui` 静默失败
+  4. 文件浏览右键：复制完整路径（本地/远程）+ 本地 Finder 打开（`open -R`）
+  5. 布局切换改带文字分段控件，默认左右
+  6. 关注列表条目拖拽排序，localStorage 持久化
+  7. ChatView 加关注/取关按钮（复用 20 条上限，双向同步）
+  8. 预览区右键复制选中内容
+  9. 关注面板高度可拉伸，localStorage 持久化
+- 零新依赖：剪贴板走 `navigator.clipboard` 既有先例；Finder 用 std `open -R`
+- 结果：✅ 用户确认开工（2026-09-10）
+
 ### 2026-09-07 · 修复：opencode 非 git 新目录的会话不出现在列表（无法关注）
 
 - 背景：用户在本机新开文件夹 + 终端 AI，列表刷新无条目。实证：`~/.claude/projects` 8/11 后无新目录、codex 9 月无 rollout，而 `~/.local/share/opencode/opencode.db` 当天 16:02 仍在写 → 新会话是 opencode。库内该会话 `project_id='global'`（worktree=`/`）：**opencode 只为 git 仓库建 project 行，非 git 目录的会话全挂 `global`，只剩 `session.directory` 记录真实 cwd**。app 按 project 表列项目 → 新文件夹永远不出现（对照组：有 `.git` 的目录当天正常建了 project 行）。
@@ -62,6 +97,8 @@
 
 ## 用户纠正记录（说一次永远生效 · 最高优先级）
 
+- 2026-09-10：「关注列表布局切换入口」→ 必须显眼（带文字），纯图标按钮用户找不到；默认左右。
+- 2026-09-10：「从关注列表点开会话」→ 必须直达会话内容页，不允许落在该目录的会话列表（本机 opencode 也一样）。
 - 2026-09-02：用户「编辑/删除/新建支持范围」→ 全部文件类型（删/建），编辑限文本/代码；删除走回收站。
 - 2026-09-02：用户「是否支持远程」→ 同时支持本地和远程主机。
 - 2026-09-02：用户「布局改法」→ 加切换按钮（左右/上下可切换），不是直接默认改掉。

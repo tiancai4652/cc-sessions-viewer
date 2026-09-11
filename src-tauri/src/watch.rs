@@ -328,7 +328,8 @@ pub fn watch_remote_session(
         }
 
         // 真有新增
-        let tail = msgs[prev_count..].to_vec();
+        let mut tail = msgs[prev_count..].to_vec();
+        crate::agents::pagination::truncate_msg_payloads(&mut tail);
         let _ = app_handle.emit(
             "session:append",
             AppendPayload {
@@ -468,8 +469,10 @@ fn process_change(app: &AppHandle, agent: &str, path: &str) {
     }
 
     if msgs.len() > prev_count {
-        // 真有新增 —— 切尾 emit。
-        let tail = msgs[prev_count..].to_vec();
+        // 真有新增 —— 切尾 emit。超大的单条载荷在这里截断（发生在序列化传前端之前），
+        // 避免一条几十 MB 的 tool output 打爆 IPC；截断由 block.truncated 标记，前端折叠展示。
+        let mut tail = msgs[prev_count..].to_vec();
+        crate::agents::pagination::truncate_msg_payloads(&mut tail);
         let _ = app.emit(
             "session:append",
             AppendPayload {

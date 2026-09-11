@@ -57,7 +57,12 @@ import { recordRecent } from './recents'
 import { recordExport, type ExportRecord } from './exportHistory'
 import { globalSearchOpen, openGlobalSearch } from './globalSearch'
 import { runBackgroundCheck } from './updateCheck'
-import { installSessionWatchListeners, setCurrentViewing, type WatchedSession } from './sessionWatch'
+import {
+  installSessionWatchListeners,
+  setCurrentViewing,
+  toggleWatch,
+  type WatchedSession,
+} from './sessionWatch'
 import { refreshTurnHookStatus } from './turnHookStatus'
 import {
   acknowledgeDesktopPetTask,
@@ -2125,7 +2130,8 @@ async function openChat(s: SessionMeta, requestedPiLeaf?: string) {
 }
 
 /** Load a read-only tab without mutating Pi's append-only transcript. Pi gets
- * its tree and the selected lineage together; all other agents use read_session. */
+ *  its tree and the selected lineage together; all other agents use
+ *  read_session_page（尾部优先分页，打开速度与文件大小解耦）。 */
 async function loadSessionTab(
   tab: ViewTab,
   sourceAgent: Agent,
@@ -2145,9 +2151,56 @@ async function loadSessionTab(
       tab.msgs = await api.readSession(sourceAgent, path)
     }
   } else {
-    tab.msgs = await api.readSession(sourceAgent, path)
+    try {
+      const page = await api.readSessionPage(sourceAgent, path)
+      tab.msgs = page.messages
+      tab.hasOlderMsgs = page.hasOlder
+      tab.pageCursor = page.cursor ?? null
+    } catch {
+      tab.msgs = await api.readSession(sourceAgent, path)
+      tab.hasOlderMsgs = false
+      tab.pageCursor = null
+    }
   }
   tab.loadingMsgs = false
+}
+
+/** 只读会话向上翻页：按 tab.pageCursor 取更早的一批，prepend 进当前窗口。
+ *  由 ChatView 顶部「加载更早的消息」按钮触发；滚动位置由 ChatView.onOlderLoaded 锚定。 */
+async function loadOlderMessages(tab: ViewTab) {
+  if (tab.type !== 'session' || !tab.session || !tab.hasOlderMsgs || !tab.pageCursor) return
+  if (tab.loadingOlderMsgs) return
+  tab.loadingOlderMsgs = true
+  try {
+    const page = await api.readSessionPage(tab.agent, tab.session.path, {
+      cursor: tab.pageCursor,
+    })
+    // 快照必须在 prepend 前一刻抓：慢加载（远程）期间用户可能已滚动，点击时的锚点会过期。
+    const paneChatView = paneViewsOf(tab.paneId)?.chatView
+    paneChatView?.onOlderLoadStart?.()
+    if (page.messages.length) tab.msgs = page.messages.concat(tab.msgs)
+    tab.hasOlderMsgs = page.hasOlder
+    tab.pageCursor = page.cursor ?? null
+    nextTick(() => paneChatView?.onOlderLoaded?.(page.messages.length))
+  } catch {
+    notify(t('toast.olderLoadFailed'), true)
+  } finally {
+    tab.loadingOlderMsgs = false
+  }
+}
+
+/** ChatView 头部星标：关注 / 取消关注当前会话（与会话列表同款逻辑与 20 条上限）。 */
+function toggleWatchSession(viewAgent: Agent, s: SessionMeta) {
+  if (!s?.path) return
+  const result = toggleWatch({
+    agent: viewAgent,
+    hostId: activeHostId.value,
+    path: s.path,
+    projectKey: activeDir.value ?? '',
+    title: s.title || shortName(s.path),
+    sessionId: s.id,
+  })
+  if (result === 'limit') notify(t('watch.limitReached'), true)
 }
 
 async function switchPiLeaf(leafId: string) {
@@ -2359,6 +2412,17 @@ async function openWatchSession(item: WatchedSession) {
   // 本机关注项沿用原语义：resume 进内嵌终端（openOrFocusTui 内部按 sessionPath 去重，
   // 同会话已有终端就 focus，绝不新开 —— 也避免撞后端独占锁）。
   if (item.hostId === null) {
+    // 已有指向该会话的 view tab（只读 / GUI chat）→ openChat 会聚焦它，优先于开终端；
+    // cwd 未知（项目列表没对上 / 旧版关注项格式）时 openOrFocusTui 会因 `!cwd` 静默返回，
+    // 用户就落在该目录的会话列表 —— 两种情况都走 openChat 兜底直达会话内容页。
+    const hasViewTab = findViewTab(t =>
+      (t.type === 'session' && t.session?.path === item.path) ||
+      (t.type === 'chat' && (t.sourceSession?.path === item.path || (!!item.sessionId && t.chatSession?.sessionId === item.sessionId)))
+    )
+    if (hasViewTab || !cwd) {
+      await openChat(meta)
+      return
+    }
     try {
       await openOrFocusTui({
         agent: item.agent,
@@ -3983,16 +4047,22 @@ async function onFocus() {
   const activeTab = viewTabs.value.find(t => t.uiId === activeViewTabId.value)
   if (activeTab && activeTab.type === 'session' && activeTab.session?.path) {
     try {
-      const oldLen = activeTab.msgs.length
-      const newMsgs = await api.readSession(activeTab.agent, activeTab.session.path)
-      activeTab.msgs = newMsgs
-      await api.watchSession(activeTab.agent, activeTab.session.path)
-      if (newMsgs.length > oldLen) {
-        activeTab.liveTailing = true
-        window.clearTimeout(activeTab.liveFadeTimer)
-        activeTab.liveFadeTimer = window.setTimeout(() => {
-          activeTab.liveTailing = false
-        }, LIVE_STALE_MS)
+      if (activeTab.hasOlderMsgs || activeTab.pageCursor) {
+        // 分页窗口（大会话）：整段重读会卡 UI 且丢掉已加载的更早页；
+        // 增量更新由 watch 的 session:append 事件负责，这里只确保 watch 在跑。
+        await api.watchSession(activeTab.agent, activeTab.session.path)
+      } else {
+        const oldLen = activeTab.msgs.length
+        const newMsgs = await api.readSession(activeTab.agent, activeTab.session.path)
+        activeTab.msgs = newMsgs
+        await api.watchSession(activeTab.agent, activeTab.session.path)
+        if (newMsgs.length > oldLen) {
+          activeTab.liveTailing = true
+          window.clearTimeout(activeTab.liveFadeTimer)
+          activeTab.liveFadeTimer = window.setTimeout(() => {
+            activeTab.liveTailing = false
+          }, LIVE_STALE_MS)
+        }
       }
     } catch {}
   }
@@ -4711,6 +4781,8 @@ provide<PaneActions>(PaneActionsKey, {
   restore,
   openSessionStats,
   switchPiLeaf,
+  loadOlderMessages,
+  toggleWatchSession,
   reveal,
   chatFromList,
   notifyArchivedBlock,

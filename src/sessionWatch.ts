@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { Agent } from './types'
 import { activeHostId } from './hostState'
 import { chatSessions, type ChatSession } from './chatSessions'
+import { sessionFileMtime } from './api'
 import {
   normalizeSessionPath,
   sessionPathsEqual,
@@ -41,10 +42,51 @@ type TerminalTurnEvent = {
 }
 
 const STORAGE_KEY = 'sessionWatch:v1'
+const ORDER_KEY = 'sessionWatch:order:v1'
 export const MAX_WATCHED_SESSIONS = 20
 
 export const watchedSessions = ref<WatchedSession[]>(loadWatchedSessions())
 export const watchRuntime = ref<Record<string, WatchRuntime>>({})
+
+// —— 显示顺序（关注列表拖拽排序）——
+// watchOrder 是用户拖出来的显示顺序（id 数组，localStorage 持久化）。没拖过时为空，
+// 渲染回落 createdAt 倒序；新关注项插到最前（与「最新在上」直觉一致）。
+const watchOrder = ref<string[]>(loadWatchOrder())
+
+function loadWatchOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(ORDER_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function persistWatchOrder() {
+  try {
+    localStorage.setItem(ORDER_KEY, JSON.stringify(watchOrder.value))
+  } catch {
+    /* 配额满 / 隐私模式：丢了只是下次回默认排序 */
+  }
+}
+
+/** 拖拽排序落库：以拖拽后的完整 id 顺序为准。拖拽进行中的即时交换传 persist=false
+ *  （每帧都写 localStorage 太浪费），松手时再以 persist=true 落一次。 */
+export function reorderWatch(orderedIds: string[], persist = true) {
+  watchOrder.value = orderedIds
+  if (persist) persistWatchOrder()
+}
+
+/** 关注列表的显示顺序：自定义顺序优先，未登记的（旧数据）按 createdAt 倒序兜底。 */
+export function watchDisplayOrder(items: WatchedSession[]): WatchedSession[] {
+  const index = new Map(watchOrder.value.map((id, i) => [id, i]))
+  return [...items].sort((a, b) => {
+    const ia = index.get(a.id) ?? Number.MAX_SAFE_INTEGER
+    const ib = index.get(b.id) ?? Number.MAX_SAFE_INTEGER
+    return ia !== ib ? ia - ib : b.createdAt - a.createdAt
+  })
+}
 
 /** 当前正在查看/打开的会话上下文（host + agent + path）。App.vue 在视图 / TUI / 主机 /
  *  agent 变化时更新；SidebarWatchList 据此高亮关注列表里正在查看的那一条。判定口径与
@@ -128,6 +170,7 @@ function setRuntime(id: string, runtime: WatchRuntime) {
 }
 
 function removeRuntime(id: string) {
+  fallbackWorking.delete(id)
   if (!(id in watchRuntime.value)) return
   const next = { ...watchRuntime.value }
   delete next[id]
@@ -184,6 +227,9 @@ export function toggleWatch(input: WatchSessionInput): ToggleWatchResult {
   ]
   setRuntime(id, { status: 'idle', updatedAt: Date.now() })
   persistWatchedSessions()
+  // 新关注项排到最前（与「最新在上」的默认排序一致），保持 order 数组与集合同步。
+  watchOrder.value = [id, ...watchOrder.value.filter((x) => x !== id)]
+  persistWatchOrder()
   void refreshWatchStatuses()
   return 'added'
 }
@@ -200,6 +246,9 @@ export function removeWatchByPath(path: string) {
   const nextRuntime = { ...watchRuntime.value }
   for (const item of removed) delete nextRuntime[item.id]
   watchRuntime.value = nextRuntime
+  const removedIds = new Set(removed.map((item) => item.id))
+  watchOrder.value = watchOrder.value.filter((id) => !removedIds.has(id))
+  persistWatchOrder()
   persistWatchedSessions()
 }
 
@@ -221,6 +270,8 @@ export function removeWatch(id: string) {
   if (!watchedSessions.value.some((item) => item.id === id)) return
   watchedSessions.value = watchedSessions.value.filter((item) => item.id !== id)
   removeRuntime(id)
+  watchOrder.value = watchOrder.value.filter((x) => x !== id)
+  persistWatchOrder()
   persistWatchedSessions()
 }
 
@@ -228,6 +279,8 @@ function handleTurnEvent(payload: TerminalTurnEvent) {
   if (!payload.path || payload.source !== 'hook') return
   const watch = findWatchByPath(payload.agent, payload.path)
   if (!watch) return
+  // hook 信号是权威状态：清掉文件活动兜底标记，避免兜底再把它拉回 working。
+  fallbackWorking.delete(watch.id)
   const signalId = payload.promptId ?? payload.sessionId
   setRuntime(
     watch.id,
@@ -267,6 +320,8 @@ function syncChatSessions() {
         && watchItem.sessionId === session.sessionId,
     )
     if (!item) continue
+    // GUI chat 状态也是权威：清兜底标记。
+    fallbackWorking.delete(item.id)
     const status = chatSessionWatchStatus(session)
     if (!status) continue
     setRuntime(item.id, {
@@ -284,6 +339,62 @@ export async function refreshWatchStatuses() {
     // Web preview/tests have no Tauri bridge; live events can still update state.
   }
   syncChatSessions()
+}
+
+// ==================== 文件活动兜底 ====================
+//
+// 痛点：关注一个正在跑的会话，状态一直显示「空闲」。根因是 hook 信号不可靠 ——
+// 会话启动早于 app 装 hook、turn 开始早于关注动作、或远程主机根本没有 hook。
+// 兜底：turn hook / GUI chat 状态是**权威**（working/done/blocked/failed 不覆盖）；
+// 当权威状态缺失（unknown/idle）时，用「transcript 近期有写入」推断 working；
+// 写入停止后回落 idle。opencode 这类库型源由后端查 session.time_updated。
+const FILE_ACTIVITY_WINDOW_MS = 15_000
+const FILE_ACTIVITY_POLL_MS = 5_000
+/** 当前由文件活动兜底置为 working 的关注项（回落 idle / 被 hook 信号接管时移除）。 */
+const fallbackWorking = new Set<string>()
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let polling = false
+
+/** 兜底单步：按文件活动时间更新一个关注项的状态（导出供测试）。
+ *  `mtimeMs` = 会话数据源最近活动时间（0 = 未知/不可达，如 ssh 闪断 —— 不动状态）。 */
+export function applyWatchFileActivity(id: string, mtimeMs: number, now = Date.now()) {
+  if (mtimeMs === 0) return
+  const fresh = now - mtimeMs <= FILE_ACTIVITY_WINDOW_MS
+  const status = watchRuntime.value[id]?.status
+  if (fresh) {
+    // hook 权威的 working 不动；其余（idle / unknown / 过期的 done/failed/blocked）
+    // 都被「近期有写入 = 正在跑」覆盖 —— hook 下一次发信号会重新接管。
+    if (status === 'working') return
+    fallbackWorking.add(id)
+    setRuntime(id, { status: 'working', updatedAt: now, signalId: watchRuntime.value[id]?.signalId })
+    return
+  }
+  // 没有近期写入：只回落「兜底自己置的 working」；hook 权威状态一律不下调。
+  if (fallbackWorking.has(id) && status === 'working') {
+    setRuntime(id, { status: 'idle', updatedAt: now, signalId: watchRuntime.value[id]?.signalId })
+  }
+  fallbackWorking.delete(id)
+}
+
+async function pollWatchFileActivity() {
+  if (polling || !watchedSessions.value.length) return
+  polling = true
+  try {
+    const results = await Promise.all(
+      watchedSessions.value.map(async (item) => {
+        try {
+          // 按关注项自己的 host 查询（可以不是当前激活主机）。
+          const mtime = await sessionFileMtime(item.agent, item.path, item.hostId)
+          return { id: item.id, mtime }
+        } catch {
+          return { id: item.id, mtime: 0 }
+        }
+      }),
+    )
+    for (const { id, mtime } of results) applyWatchFileActivity(id, mtime)
+  } finally {
+    polling = false
+  }
 }
 
 export async function installSessionWatchListeners(): Promise<() => void> {
@@ -314,10 +425,18 @@ export async function installSessionWatchListeners(): Promise<() => void> {
     { deep: true },
   )
   await refreshWatchStatuses()
+  void pollWatchFileActivity()
+  if (pollTimer == null) {
+    pollTimer = setInterval(() => { void pollWatchFileActivity() }, FILE_ACTIVITY_POLL_MS)
+  }
   const teardown = () => {
     for (const unlisten of unlisteners) unlisten()
     stopChatWatch?.()
     stopChatWatch = null
+    if (pollTimer != null) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
     listenerTeardown = null
   }
   listenerTeardown = teardown
@@ -328,9 +447,17 @@ export async function installSessionWatchListeners(): Promise<() => void> {
 export function resetSessionWatchForTests() {
   listenerTeardown?.()
   listenerTeardown = null
+  if (pollTimer != null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  fallbackWorking.clear()
+  polling = false
   watchedSessions.value = []
   watchRuntime.value = {}
+  watchOrder.value = []
   localStorage.removeItem(STORAGE_KEY)
+  localStorage.removeItem(ORDER_KEY)
 }
 
 export function restoreSessionWatchFromStorageForTests(items: WatchedSession[]) {

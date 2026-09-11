@@ -19,7 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use serde_json::{json, Map};
 
-use super::{ChatEvent, ChatProcessModel, SessionSource};
+use super::pagination::{self, session_file_len, session_file_mtime};
+use super::{ChatEvent, ChatProcessModel, SessionMsgPage, SessionSource};
 use crate::agent_command::AgentCommand;
 use crate::stats::{
     pricing, shell as shell_util,
@@ -76,7 +77,7 @@ struct Meta {
 }
 
 #[derive(Debug, Clone)]
-struct TitleIndexEntry {
+pub(crate) struct TitleIndexEntry {
     name: String,
     updated_at_ms: Option<i64>,
 }
@@ -1430,6 +1431,22 @@ fn read_with_title_index(
     title_index: &HashMap<String, TitleIndexEntry>,
 ) -> Result<Vec<Msg>, String> {
     let file = fs::File::open(path).map_err(|e| format!("Failed to open session: {e}"))?;
+    codex_parse_lines(BufReader::new(file).lines().map_while(Result::ok), title_index)
+}
+
+/// 逐行把 rollout 记录归一成 `Msg[]` —— [`read_with_title_index`]（全量）与分页读取
+/// （[`parse_page_lines`]）共用这**同一份**解析，不另写第二份。
+/// 行可以是 owned String（`BufReader::lines`）或 `&str`（分页窗口切片）。
+/// 跨行状态（图片配对、patch 回填、title 改写）只在传入的行序列内部生效 ——
+/// 与实时 tail 的增量行为一致，是分页的固有取舍。
+pub(crate) fn codex_parse_lines<I>(
+    lines: I,
+    title_index: &HashMap<String, TitleIndexEntry>,
+) -> Result<Vec<Msg>, String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
     let mut msgs = Vec::new();
     let mut pending_user_images: Vec<Block> = Vec::new();
     let mut tool_input_paths: HashMap<String, String> = HashMap::new();
@@ -1440,7 +1457,8 @@ fn read_with_title_index(
     let mut first_user_title = String::new();
     let mut saw_explicit_rename = false;
     let mut model_hint: Option<String> = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in lines {
+        let line = line.as_ref();
         if line.trim().is_empty() {
             continue;
         }
@@ -1903,6 +1921,16 @@ fn post_process_codex_session_msgs(msgs: &mut [Msg]) {
     }
 }
 
+/// 分页窗口解析入口（`agents::pagination` 引擎回调）：`lines` 是一段**完整行**。
+/// 与 [`read_session`] 一致：解析完做同一条 codex 后处理（逐消息、页内安全）。
+/// 行内解析不会失败（坏行跳过），title index 打不开时按无标题处理。
+pub(crate) fn parse_page_lines(lines: &[&str]) -> Vec<Msg> {
+    let title_index = load_title_index();
+    let mut msgs = codex_parse_lines(lines.iter().copied(), &title_index).unwrap_or_default();
+    post_process_codex_session_msgs(&mut msgs);
+    msgs
+}
+
 // ---- GUI chat（codex exec --json 实时事件流）---------------------------------
 //
 // 注意：这跟浏览模式（read_with_title_index 读落盘 rollout）是**两套完全不同的事件
@@ -2199,6 +2227,27 @@ impl SessionSource for CodexSource {
         let mut msgs = read(path)?;
         post_process_codex_session_msgs(&mut msgs);
         Ok(msgs)
+    }
+
+    /// 尾部优先分页：字节窗口引擎 + [`parse_page_lines`]（与全量 read 同一份解析）+
+    /// 与 [`Self::read_session`] 相同的 codex 后处理 + 载荷截断（出缓存后兜一遍）。
+    fn read_session_page(
+        &self,
+        path: &str,
+        _leaf_id: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        pagination::read_page_with_cache(
+            "codex",
+            path,
+            session_file_len(path)?,
+            session_file_mtime(path),
+            limit,
+            cursor,
+            &mut parse_page_lines,
+            &pagination::fetch_local(path),
+        )
     }
 
     fn rename_session(&self, path: &Path, name: &str) -> Result<(), String> {
@@ -3947,4 +3996,69 @@ fn gui_chat_uses_codex_app_server_process_model() {
         ChatProcessModel::CodexAppServer
     );
     assert_eq!(ChatProcessModel::CodexAppServer.as_str(), "codexAppServer");
+}
+
+// ---- 分页读取（尾部优先）与全量读取的一致性 ----
+
+#[cfg(test)]
+fn codex_walk_pages(src: &CodexSource, path: &str, limit: usize) -> Vec<Msg> {
+    let mut cursor: Option<String> = None;
+    let mut collected: Vec<Vec<Msg>> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = src
+            .read_session_page(path, None, limit, cursor.as_deref())
+            .expect("page read");
+        collected.push(page.messages);
+        pages += 1;
+        if page.has_older {
+            cursor = page.cursor;
+            assert!(pages < 20, "翻页应在有限步内收敛");
+        } else {
+            assert!(page.cursor.is_none());
+            break;
+        }
+    }
+    // 页是尾部优先收集的：反转拼接得到时间正序的完整消息流。
+    collected.into_iter().rev().flatten().collect()
+}
+
+#[test]
+fn codex_paged_read_matches_full_read_across_pages() {
+    let mut lines = vec![json!({
+        "type": "session_meta",
+        "payload": { "id": "thread-page", "timestamp": "2026-01-01T00:00:00Z", "model": "gpt-5.1" }
+    })
+    .to_string()];
+    // ~1200 行、每行 ~1KB：强制 1MB 首窗至少跨两页，验证翻页拼接不重不漏。
+    // 固件不含跨行状态（图片配对 / patch 回填），任何页边界下都应与全量一致。
+    let pad = "x".repeat(900);
+    for i in 0..600 {
+        lines.push(
+            json!({"type":"event_msg","payload":{"type":"user_message","message":format!("question {i} {pad}")}})
+                .to_string(),
+        );
+        lines.push(
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("answer {i} {pad}")}})
+                .to_string(),
+        );
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let dir = std::env::temp_dir().join(format!("csv-codex-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("page-parity.jsonl");
+    std::fs::write(&path, refs.join("\n") + "\n").unwrap();
+    let src = CodexSource;
+    let full = src
+        .read_session(path.to_string_lossy().as_ref())
+        .expect("full read");
+    let paged = codex_walk_pages(&src, path.to_string_lossy().as_ref(), 300);
+    assert_eq!(paged.len(), full.len(), "翻页拼接应与全量读取条数一致");
+    for (a, b) in paged.iter().zip(full.iter()) {
+        assert_eq!(a.role, b.role);
+        let at = a.blocks.iter().find_map(|blk| blk.text.clone()).unwrap_or_default();
+        let bt = b.blocks.iter().find_map(|blk| blk.text.clone()).unwrap_or_default();
+        assert_eq!(at, bt, "翻页拼接消息内容应与全量读取一致");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

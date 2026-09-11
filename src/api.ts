@@ -14,6 +14,7 @@ import type {
   ProjectFileEntry,
   ProjectInfo,
   SessionPage,
+  SessionMsgPage,
   Msg,
   StatsRange,
   StatsScope,
@@ -146,6 +147,27 @@ export const listSessions = (
 
 export const readSession = (agent: Agent, path: string, leafId?: string) =>
   invoke<Msg[]>('read_session', { agent, path, leafId, host: activeHostId.value })
+
+/** 尾部优先分页读取：首次 cursor 传 null 取文件尾部 ~limit 条；之后把上一页返回的
+ *  cursor 原样传回即可向文件头部方向翻页（打开速度与文件大小解耦）。 */
+export const readSessionPage = (
+  agent: Agent,
+  path: string,
+  options: { limit?: number; cursor?: string | null; leafId?: string | null } = {},
+) =>
+  invoke<SessionMsgPage>('read_session_page', {
+    agent,
+    path,
+    leafId: options.leafId ?? null,
+    limit: options.limit ?? null,
+    cursor: options.cursor ?? null,
+    host: activeHostId.value,
+  })
+
+/** 单会话最近活动时间（ms epoch；0 = 未知/不可达）。关注状态兜底轮询用。
+ *  注意按关注项**自己的 host** 查询（可以不是当前激活主机），故不走 activeHostId。 */
+export const sessionFileMtime = (agent: Agent, path: string, host: string | null) =>
+  invoke<number>('session_file_mtime', { agent, path, host })
 
 export const sessionTree = (agent: Agent, path: string) =>
   invoke<PiTreeNode[]>('session_tree', { agent, path, host: activeHostId.value })

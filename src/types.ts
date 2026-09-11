@@ -171,6 +171,8 @@ export interface Block {
   inlinePlaceholder?: string
   /** Pi todo tool result's structured current task list. */
   piTodoSummary?: PiTodoSummary
+  /** 后端把超大载荷（>256KB）截断到阈值后打的标记；前端对这类消息做折叠展示。 */
+  truncated?: boolean
 }
 
 export interface PiTodoSummary {
@@ -195,6 +197,15 @@ export interface Msg {
    *  system / command-output）。后端 claude 源填充；其它 agent 不填 → undefined。
    *  非空时前端把这条渲染成低调的「系统」块，而非「Me」气泡。 */
   metaKind?: string
+}
+
+/** `read_session_page` 的一页结果 —— 尾部优先分页读取（与 Rust 端 SessionMsgPage 同形）。
+ *  `cursor` 对调用方不透明：非空时原样传回下一次调用即可取更早的一批；
+ *  `hasOlder=false` 表示已到文件开头。 */
+export interface SessionMsgPage {
+  messages: Msg[]
+  hasOlder: boolean
+  cursor?: string | null
 }
 
 /** 全局搜索的命中条目（与 Rust 端 SearchHit 同形）。 */

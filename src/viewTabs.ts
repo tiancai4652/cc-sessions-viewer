@@ -34,6 +34,10 @@ export interface ViewTab {
   session: SessionMeta | null
   msgs: Msg[]
   loadingMsgs: boolean
+  // session tab 分页（尾部优先读取）：cursor 非空表示还有更早的消息未加载
+  pageCursor: string | null
+  hasOlderMsgs: boolean
+  loadingOlderMsgs: boolean
   /** Pi read-only branch state; omitted for other agents. */
   piTree: PiTreeNode[] | null
   piLeafId: string | null
@@ -101,6 +105,9 @@ export function createViewTab(partial: Partial<ViewTab> & Pick<ViewTab, 'type' |
     session: null,
     msgs: [],
     loadingMsgs: false,
+    pageCursor: null,
+    hasOlderMsgs: false,
+    loadingOlderMsgs: false,
     piTree: null,
     piLeafId: null,
     chatSession: null,

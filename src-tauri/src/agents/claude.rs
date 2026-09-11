@@ -13,7 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use rayon::prelude::*;
 use serde_json::Value;
 
-use super::{ChatEvent, SessionSource};
+use super::pagination::{self, session_file_len, session_file_mtime};
+use super::{ChatEvent, SessionSource, SessionMsgPage};
 use crate::agent_command::AgentCommand;
 use crate::stats::{
     pricing, shell as shell_util,
@@ -146,6 +147,27 @@ impl SessionSource for ClaudeSource {
         let mut msgs = read(path)?;
         crate::util::post_process_session_msgs(&mut msgs);
         Ok(msgs)
+    }
+
+    /// 尾部优先分页：字节窗口引擎 + [`parse_page_lines`]（与全量 read 同一份解析）+
+    /// 与 [`Self::read_session`] 相同的后处理 + 载荷截断（截断发生在入缓存之前）。
+    fn read_session_page(
+        &self,
+        path: &str,
+        _leaf_id: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        pagination::read_page_with_cache(
+            "claude",
+            path,
+            session_file_len(path)?,
+            session_file_mtime(path),
+            limit,
+            cursor,
+            &mut parse_page_lines,
+            &pagination::fetch_local(path),
+        )
     }
 
     fn discover_stats_sessions(&self, project_key: &str) -> Result<Vec<SessionMeta>, String> {
@@ -1457,12 +1479,40 @@ fn scan_uncached(fp: &Path, size: u64, modified: u64) -> SessionMeta {
 
 fn read(path: &str) -> Result<Vec<Msg>, String> {
     let file = fs::File::open(path).map_err(|e| format!("Failed to open session: {e}"))?;
+    let mut msgs = parse_lines_into(BufReader::new(file).lines().map_while(Result::ok));
+    sort_compact_summaries(&mut msgs);
+    Ok(msgs)
+}
+
+/// `/compact` 的「上下文摘要」记录在文件顺序上排在触发它的 `/compact` 命令之前，但
+/// timestamp 晚得多（压缩完成时刻）。仅当存在压缩摘要、且每条消息都带 timestamp 时，
+/// 按 timestamp **稳定**排序把摘要归位 —— 其余消息本就按时间写入，稳定排序不会扰动
+/// 它们（ISO-8601 + `Z`，字典序即时间序）。
+fn sort_compact_summaries(msgs: &mut [Msg]) {
+    if msgs
+        .iter()
+        .any(|m| m.meta_kind.as_deref() == Some("compact"))
+        && msgs.iter().all(|m| m.timestamp.is_some())
+    {
+        msgs.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    }
+}
+
+/// 逐行把 JSONL 记录归一成 `Msg[]` —— [`read`]（全量）与分页读取（
+/// [`parse_page_lines`]）共用这**同一份**解析，不另写第二份。
+/// 行可以是 owned String（`BufReader::lines`）或 `&str`（分页窗口切片）。
+fn parse_lines_into<I>(lines: I) -> Vec<Msg>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
     let mut msgs: Vec<Msg> = Vec::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in lines {
+        let line = line.as_ref();
         if line.trim().is_empty() {
             continue;
         }
-        let v: Value = match serde_json::from_str(&line) {
+        let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -1511,19 +1561,17 @@ fn read(path: &str) -> Result<Vec<Msg>, String> {
             msgs.push(msg);
         }
     }
-    // Claude Code 把 `/compact` 的「上下文摘要」记录写在续聊上下文的**开头** —— 文件顺序上
-    // 它排在触发它的 `/compact` 命令之前，但它的 timestamp 其实晚得多（压缩完成的时刻）。
-    // 直接按文件顺序渲染会让「摘要结果」跑到用户的 `/compact` 消息上方（很反直觉）。
-    // 仅当存在压缩摘要、且每条消息都带 timestamp 时，按 timestamp **稳定**排序把摘要归位 ——
-    // 其余消息本就按时间写入，稳定排序不会扰动它们（ISO-8601 + `Z`，字典序即时间序）。
-    if msgs
-        .iter()
-        .any(|m| m.meta_kind.as_deref() == Some("compact"))
-        && msgs.iter().all(|m| m.timestamp.is_some())
-    {
-        msgs.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-    }
-    Ok(msgs)
+    msgs
+}
+
+/// 分页窗口解析入口（`agents::pagination` 引擎回调）：`lines` 是一段**完整行**。
+/// 与 [`read_session`] 一致：解析完做同一条 [`crate::util::post_process_session_msgs`]
+/// 后处理（逐消息、页内安全），否则分页消息会缺路径抬升 / 附件归并。
+pub(crate) fn parse_page_lines(lines: &[&str]) -> Vec<Msg> {
+    let mut msgs = parse_lines_into(lines.iter().copied());
+    sort_compact_summaries(&mut msgs);
+    crate::util::post_process_session_msgs(&mut msgs);
+    msgs
 }
 
 /// 把单条 JSONL 记录（或 stream-json 事件里同形的 `message` 记录）解析成一条 `Msg`。
@@ -4097,5 +4145,75 @@ mod tests {
         assert_eq!(prettify_name("animejs"), "Animejs");
         assert_eq!(prettify_name("create-promo-video"), "Create Promo Video");
         assert_eq!(prettify_name("planning_with-files"), "Planning With Files");
+    }
+
+    // ---- 分页读取（尾部优先）与全量读取的一致性 ----
+
+    /// 逐页向文件头部方向翻，拼出完整消息流。
+    fn walk_pages(path: &Path, limit: usize) -> Vec<Msg> {
+        let src = ClaudeSource;
+        let mut cursor: Option<String> = None;
+        let mut collected: Vec<Vec<Msg>> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = src
+                .read_session_page(path.to_str().unwrap(), None, limit, cursor.as_deref())
+                .expect("page read");
+            collected.push(page.messages);
+            pages += 1;
+            if page.has_older {
+                cursor = page.cursor;
+                assert!(pages < 20, "翻页应在有限步内收敛");
+            } else {
+                assert!(page.cursor.is_none());
+                break;
+            }
+        }
+        // 页是尾部优先收集的：反转拼接得到时间正序的完整消息流。
+        collected.into_iter().rev().flatten().collect()
+    }
+
+    #[test]
+    fn claude_paged_read_matches_full_read_across_pages() {
+        let dir = std::env::temp_dir().join(format!("csv-claude-page-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("page-parity.jsonl");
+        // ~1200 行、每行 ~1KB：强制 1MB 首窗至少跨两页。
+        let pad = "x".repeat(900);
+        let mut body = String::new();
+        for i in 0..600 {
+            body.push_str(
+                &json!({
+                    "type": "user",
+                    "uuid": format!("u{i}"),
+                    "timestamp": format!("2026-01-01T00:{:02}:{:02}.000Z", i / 60, i % 60),
+                    "pad": pad,
+                    "message": { "role": "user", "content": format!("question {i}") }
+                })
+                .to_string(),
+            );
+            body.push('\n');
+            body.push_str(
+                &json!({
+                    "type": "assistant",
+                    "uuid": format!("a{i}"),
+                    "timestamp": format!("2026-01-01T00:{:02}:{:02}.500Z", i / 60, i % 60),
+                    "pad": pad,
+                    "message": { "role": "assistant", "content": format!("answer {i}") }
+                })
+                .to_string(),
+            );
+            body.push('\n');
+        }
+        fs::write(&path, body).unwrap();
+        let full = ClaudeSource
+            .read_session(path.to_str().unwrap())
+            .expect("full read");
+        let paged = walk_pages(&path, 300);
+        assert_eq!(paged.len(), full.len(), "翻页拼接应与全量读取条数一致");
+        for (a, b) in paged.iter().zip(full.iter()) {
+            assert_eq!(a.uuid, b.uuid, "翻页拼接的 uuid 序列应与全量读取一致");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

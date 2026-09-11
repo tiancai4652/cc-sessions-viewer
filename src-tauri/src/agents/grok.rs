@@ -16,7 +16,8 @@ use rayon::prelude::*;
 use rusqlite::OpenFlags;
 use serde_json::Value;
 
-use super::{SessionSource, SessionStorageKind, SessionStorageUnit};
+use super::pagination::{self, session_file_len, session_file_mtime};
+use super::{SessionMsgPage, SessionSource, SessionStorageKind, SessionStorageUnit};
 use crate::agent_command::AgentCommand;
 use crate::stats::pricing;
 use crate::stats::shell::{extract_first_command, extract_mcp_server};
@@ -977,7 +978,7 @@ fn upsert_tool_result(
     }
 }
 
-fn summary_model_for_updates(path: &Path) -> Option<String> {
+pub(crate) fn summary_model_for_updates(path: &Path) -> Option<String> {
     let summary = path.parent().map(read_summary).unwrap_or(Value::Null);
     nonempty_string(&summary, "current_model_id").map(str::to_owned)
 }
@@ -986,6 +987,22 @@ fn read_updates(path: &Path) -> Result<Vec<Msg>, String> {
     let file = fs::File::open(path)
         .map_err(|error| format!("Failed to open Grok Build session: {error}"))?;
     let fallback_model = summary_model_for_updates(path);
+    Ok(grok_parse_updates_lines(
+        BufReader::new(file).lines().map_while(Result::ok),
+        fallback_model,
+    ))
+}
+
+/// 逐行把 `updates.jsonl` 事件流归一成 `Msg[]` —— [`read_updates`]（全量）与分页读取
+/// （[`GrokSource::read_session_page`] 的窗口回调）共用这**同一份**解析，不另写第二份。
+/// 行可以是 owned String（`BufReader::lines`）或 `&str`（分页窗口切片）。跨行状态
+/// （chunk 合并、tool_call/tool_call_update 配对）只在传入的行序列内部生效 —— 与实时
+/// tail 的增量行为一致，是分页的固有取舍。
+pub(crate) fn grok_parse_updates_lines<I>(lines: I, fallback_model: Option<String>) -> Vec<Msg>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
     let mut messages = Vec::new();
     let mut seen_event_ids = HashSet::new();
     let mut last_chunk: Option<LastChunk> = None;
@@ -993,7 +1010,8 @@ fn read_updates(path: &Path) -> Result<Vec<Msg>, String> {
     let mut tool_result_by_id: HashMap<String, usize> = HashMap::new();
     let mut plan_message_index: Option<usize> = None;
 
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in lines {
+        let line = line.as_ref();
         if line.trim().is_empty() {
             continue;
         }
@@ -1212,7 +1230,7 @@ fn read_updates(path: &Path) -> Result<Vec<Msg>, String> {
         }
     }
     crate::util::post_process_session_msgs(&mut messages);
-    Ok(messages)
+    messages
 }
 
 fn visible_message_count(messages: &[Msg]) -> usize {
@@ -1905,6 +1923,31 @@ impl SessionSource for GrokSource {
 
     fn read_session(&self, path: &str) -> Result<Vec<Msg>, String> {
         read_updates(Path::new(path))
+    }
+
+    /// 尾部优先分页：字节窗口引擎 + [`grok_parse_updates_lines`]（与全量 read 同一份
+    /// 解析）+ 载荷截断。`updates.jsonl` 的同目录 `summary.json` 提供 fallback 模型名。
+    fn read_session_page(
+        &self,
+        path: &str,
+        _leaf_id: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<SessionMsgPage, String> {
+        let fallback_model = summary_model_for_updates(Path::new(path));
+        let mut parse = move |lines: &[&str]| -> Vec<Msg> {
+            grok_parse_updates_lines(lines.iter().copied(), fallback_model.clone())
+        };
+        pagination::read_page_with_cache(
+            "grok",
+            path,
+            session_file_len(path)?,
+            session_file_mtime(path),
+            limit,
+            cursor,
+            &mut parse,
+            &pagination::fetch_local(path),
+        )
     }
 
     fn rename_session(&self, path: &Path, name: &str) -> Result<(), String> {
@@ -3177,6 +3220,66 @@ mod tests {
         fs::write(&lock_path, b"viewer-pid=123\n").unwrap();
         let viewer_metadata = fs::metadata(&lock_path).unwrap();
         assert!(!is_stale_empty_summary_lock(&viewer_metadata, old));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ---- 分页读取（尾部优先）与全量读取的一致性 ----
+
+    /// 逐页向文件头部方向翻，拼出完整消息流。
+    fn walk_pages(path: &Path, limit: usize) -> Vec<Msg> {
+        let src = GrokSource;
+        let mut cursor: Option<String> = None;
+        let mut collected: Vec<Vec<Msg>> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = src
+                .read_session_page(path.to_str().unwrap(), None, limit, cursor.as_deref())
+                .expect("page read");
+            collected.push(page.messages);
+            pages += 1;
+            if page.has_older {
+                cursor = page.cursor;
+                assert!(pages < 20, "翻页应在有限步内收敛");
+            } else {
+                assert!(page.cursor.is_none());
+                break;
+            }
+        }
+        // 页是尾部优先收集的：反转拼接得到时间正序的完整消息流。
+        collected.into_iter().rev().flatten().collect()
+    }
+
+    #[test]
+    fn grok_paged_read_matches_full_read_across_pages() {
+        let root = scratch("page-parity");
+        fs::create_dir_all(&root).unwrap();
+        // ~1200 条事件、每条 ~1KB：强制 1MB 首窗至少跨两页。
+        let pad = "x".repeat(900);
+        let mut lines = Vec::new();
+        for i in 0..600 {
+            lines.push(event(
+                &format!("e-user-{i}"),
+                &format!("p-{i}"),
+                "user_message_chunk",
+                serde_json::json!({ "content": [{ "type": "text", "text": format!("question {i} {pad}") }] }),
+            ));
+            lines.push(event(
+                &format!("e-agent-{i}"),
+                &format!("p-{i}"),
+                "agent_message_chunk",
+                serde_json::json!({ "content": [{ "type": "text", "text": format!("answer {i} {pad}") }] }),
+            ));
+        }
+        let updates = create_session(&root, "proj-page", "sess-page", serde_json::json!({}), &lines);
+        let full = read_updates(&updates).expect("full read");
+        let paged = walk_pages(&updates, 300);
+        assert_eq!(paged.len(), full.len(), "翻页拼接应与全量读取条数一致");
+        for (a, b) in paged.iter().zip(full.iter()) {
+            assert_eq!(a.role, b.role);
+            let at = a.blocks.iter().find_map(|blk| blk.text.clone()).unwrap_or_default();
+            let bt = b.blocks.iter().find_map(|blk| blk.text.clone()).unwrap_or_default();
+            assert_eq!(at, bt, "翻页拼接消息内容应与全量读取一致");
+        }
         let _ = fs::remove_dir_all(root);
     }
 }
