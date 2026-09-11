@@ -1,6 +1,6 @@
 [package]
 name = "cc-sessions-viewer"
-version = "0.3.25"
+version = "0.3.27"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -88,6 +88,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSMenu", "NSMenuItem", "NSFont", "NSColor",
     "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
     "NSImage", "NSGraphics", "NSParagraphStyle",
+    "NSPasteboard", "NSBitmapImageRep", "NSImageRep",
     "NSTextField", "NSControl", "NSText", "NSStackView", "NSBox",
 ] }
 
@@ -101,3 +102,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# 测试里需要把文件 mtime 拨到过去，验证目录容量治理的年龄判据；std 只能读不能写 mtime。
+filetime = "0.2"

@@ -56,3 +56,12 @@
   8. 预览区右键复制选中内容
   9. 关注面板高度可拉伸
 - 实现完成后**不要重新安装/重打包 app**，等用户验收。
+
+## Verifying the running UI（来自上游）
+
+当任务需要**查看或驱动运行中的 app**（截图 / 读真实 DOM / 点真实按钮 / 调真实 Tauri command）时，先读：
+
+**[`.claude/skills/tauri-dev-mcp/SKILL.md`](.claude/skills/tauri-dev-mcp/SKILL.md)**
+
+开工前读，不要等失败再读：直接 `npm run tauri dev` 启动的 dev 构建**不带** MCP bridge，所有 bridge 工具会连不上且日志无提示。该文件还覆盖 1420 端口冲突、窗口不在前台时截图过期、如何干净退出等问题。
+

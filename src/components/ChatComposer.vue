@@ -19,7 +19,7 @@ import {
   type ChatSession,
   type QueuedMessage,
 } from '../chatSessions'
-import { buildChatHistory, type ChatHistoryEntry } from '../chatInputHistory'
+import { buildChatHistory, needsImageBytes, type ChatHistoryEntry } from '../chatInputHistory'
 import { setChatDraft, takeChatDraft } from '../chatDrafts'
 import { parseChatSlashAction } from '../chatSlashActions'
 import { systemSlashCommands } from '../chatSystemCommands'
@@ -90,11 +90,8 @@ const claudeRuntimeApiKeySource = ref<string | undefined>(undefined)
 // settings.json 的全局 effortLevel。transcript 不记录 effort、CLI 不带 --effort 即用它，
 // 故续聊未改档前 effort 选择器展示它（真实生效默认），而不是滑杆假定的 levels[0]。
 const claudeRuntimeEffortLevel = ref<string | undefined>(undefined)
-// Codex 是否通过第三方 API key / 自定义端点使用（config.toml 有 model_provider）。
-// 若是，隐藏仅官方订阅可用的模型（如 GPT-5.3-Codex-Spark）。
-const codexUsingApiKey = ref(false)
-// runtime info（含是否走 alias）是否已就位。非 claude/codex 没有这步，直接视为已就位。
-const runtimeLoaded = ref(props.session.agent !== 'claude' && props.session.agent !== 'codex')
+// runtime info（是否走 alias）是否已就位。只有 claude 有这一步，其余 agent 直接视为已就位。
+const runtimeLoaded = ref(props.session.agent !== 'claude')
 
 // ⌘U / Ctrl+U 全局唤起文件选择器 —— 挂在 window 上（而非 textarea），未聚焦输入框时也响应。
 const isMac = /Mac/i.test(navigator.platform)
@@ -154,19 +151,6 @@ onMounted(() => {
         claudeAliasTargets.value = {}
         claudeRuntimeApiKeySource.value = undefined
         claudeRuntimeEffortLevel.value = undefined
-      })
-      .finally(() => {
-        runtimeLoaded.value = true
-      })
-  }
-  if (props.session.agent === 'codex') {
-    void api
-      .codexRuntimeInfo()
-      .then((info) => {
-        codexUsingApiKey.value = info.usesApiKey
-      })
-      .catch(() => {
-        codexUsingApiKey.value = false
       })
       .finally(() => {
         runtimeLoaded.value = true
@@ -237,6 +221,7 @@ watch(() => props.session, (session, previousSession) => {
   saveDraft(previousSession)
   // 图片读取属于旧会话；切换后不能阻塞新会话的发送按钮。
   pendingInlineImages.value = 0
+  cancelHistoryHydration()
   const draft = takeDraft(session)
   text.value = draft?.text ?? ''
   images.value = draft ? bindImagesToText(text.value, draft.images.map((image) => ({ ...image }))) : []
@@ -333,7 +318,6 @@ const claudeAliasMode = computed(
 const modelMenuOptions = computed<ModelMenuOptions>(() => ({
   claudeAliasMode: claudeAliasMode.value,
   claudeAliasTargets: claudeAliasTargets.value,
-  codexApiKeyMode: codexUsingApiKey.value,
 }))
 const showModelPicker = computed(() => hasModelChoice(agent.value, modelMenuOptions.value))
 // 生效中的模型：用户没显式选过时（新会话 session.model=undefined）回落到运行时实际模型
@@ -1097,9 +1081,19 @@ function exitHistory() {
 /** 把一条历史输入回填进输入框，光标移到末尾。 */
 function applyHistoryEntry(e: ChatHistoryEntry) {
   text.value = e.text
-  images.value = bindImagesToText(text.value, e.images.map((i) => ({ ...i })))
+  const restored = e.images.map((i) => ({ ...i }))
   resetInlineImageSequence(text.value)
   files.value = e.files.map((f) => ({ ...f }))
+  // 历史里的图片可能只是一条本地路径（会话图片磁盘缓存、Codex 的 @文件、剪贴板截图）。
+  // 先读盘补上字节再挂进附件栏 —— 不能先挂一个空壳，否则用户在读盘完成前按下回车就
+  // 发出一张空图。读不到的直接丢掉，跟以前对远程 URL 的处理一致。
+  const seq = ++historyHydrateSeq
+  if (restored.some(needsImageBytes)) {
+    images.value = []
+    void hydrateHistoryImages(seq, restored)
+  } else {
+    images.value = bindImagesToText(text.value, restored)
+  }
   nextTick(() => {
     autosize()
     const el = taEl.value
@@ -1108,6 +1102,41 @@ function applyHistoryEntry(e: ChatHistoryEntry) {
       el.setSelectionRange(end, end)
     }
   })
+}
+
+// 序号：读盘期间输入框可能已经翻去了别的历史、或者整个换了会话。每一次改写附件栏的
+// 操作都推进它，落后的那次回填到手也不许写。
+let historyHydrateSeq = 0
+
+/** 让所有在飞的历史回填作废（换会话时用：那些字节属于上一个会话的输入框）。 */
+function cancelHistoryHydration() {
+  historyHydrateSeq++
+}
+
+async function hydrateHistoryImages(seq: number, restored: ChatImageAttachment[]) {
+  const filled = await Promise.all(
+    restored.map(async (image) => {
+      if (!needsImageBytes(image)) return image
+      try {
+        const bytes = await api.readFileBase64(image.sourcePath!)
+        return {
+          ...image,
+          mediaType: bytes.mediaType,
+          data: bytes.data,
+          dataUrl: `data:${bytes.mediaType};base64,${bytes.data}`,
+        }
+      } catch {
+        return null
+      }
+    }),
+  )
+  if (seq !== historyHydrateSeq) return
+  // 读盘期间用户可能又贴了图 —— 附件栏在发起时被清空过，现在还在里面的都是这期间新加的，
+  // 接在回填结果后面，别整栏覆盖掉。
+  images.value = bindImagesToText(text.value, [
+    ...images.value,
+    ...filled.filter((image): image is ChatImageAttachment => image !== null),
+  ])
 }
 
 /** 保存当前输入到所属会话；空草稿直接清除，避免发送后重新进入又恢复旧内容。 */
@@ -1241,6 +1270,14 @@ function deleteInlineFileMentionAtCaret(key: 'Backspace' | 'Delete'): boolean {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  // WKWebView may expose a macOS screenshot as a native paste button instead
+  // of a File in ClipboardEvent. Handle Command+V here so Chat gets the same
+  // inline attachment behavior as drag/select, while plain text still pastes.
+  if (isMac && e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+    e.preventDefault()
+    void pasteMacClipboard()
+    return
+  }
   // 已经提交的行内文件/文件夹 token 不是正在输入的 @ 查询。keydown 先于
   // keyup 的光标检测发生，因此这里也要同步清掉可能尚未来得及关闭的旧浮层，
   // 尤其是文件夹 token 不能被右方向键误判成“继续下钻”。
@@ -1436,10 +1473,59 @@ function onPaste(e: ClipboardEvent) {
   const items = e.clipboardData?.items
   if (!items) return
   const imgs = Array.from(items).filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
-  if (!imgs.length) return
+  if (!imgs.length) {
+    // Some macOS clipboard providers advertise an image type but return no
+    // File object from WebKit. The keydown path normally handles Command+V;
+    // this covers menu Paste and providers that dispatch paste directly.
+    const types = e.clipboardData?.types ?? []
+    if (isMac && Array.from(types).some((type) => type === 'Files' || type.startsWith('image/'))) {
+      e.preventDefault()
+      void pasteMacClipboard()
+    }
+    return
+  }
   e.preventDefault()
   const files = imgs.map((it) => it.getAsFile()).filter((f): f is File => !!f)
   void pasteImagesAtCaret(files)
+}
+
+async function pasteMacClipboard() {
+  try {
+    const path = await api.saveMacosClipboardImage()
+    if (path) {
+      await pasteImagePathAtCaret(path)
+      return
+    }
+  } catch {
+    // Older desktop binaries may not expose the native command. Fall back to
+    // native text access below; the browser paste path remains available for
+    // non-macOS and older sessions.
+  }
+  try {
+    const value = await api.readMacosClipboardText()
+    if (!value) return
+    const el = taEl.value
+    if (!el) return
+    const start = el.selectionStart ?? text.value.length
+    const end = el.selectionEnd ?? start
+    text.value = text.value.slice(0, start) + value + text.value.slice(end)
+    const caret = start + value.length
+    await nextTick()
+    el.focus()
+    el.setSelectionRange(caret, caret)
+    autosize()
+    detectSlash()
+    detectMention()
+  } catch {
+    // Clipboard permissions are optional; leave the composer unchanged.
+  }
+}
+
+async function pasteImagePathAtCaret(path: string) {
+  const { mediaType, data } = await api.readFileBase64(path)
+  const blob = await (await fetch(`data:${mediaType};base64,${data}`)).blob()
+  const file = new File([blob], baseName(path) || 'image.png', { type: mediaType })
+  await pasteImagesAtCaret([file])
 }
 
 async function pasteImagesAtCaret(files: File[]) {

@@ -13,6 +13,18 @@
 
 ## 决策记录
 
+### 2026-09-11 · 合并上游 v0.3.27（分支 merge/upstream-v0.3.27，未重装）
+
+- 背景：上游 14 个新提交（v0.3.26→v0.3.27），核心是 **24GB 内存暴涨 + 磁盘无限占用大修复**（watch 线程封顶 / view tab 逐出转快照 / Shiki 缓存按字节 / 图片落盘缓存 / 回收站 30 天保留 / 存储与诊断面板）+ codex 列表 800ms→40ms + 列表滚动位置保持（v-show 常驻）。用户在独立分支合并，不影响其当前使用的 app（安装包仍是 a92bd33 构建）。
+- 冲突解决原则（20 个文件）：**保留 fork 的远程 SSH 架构（host 参数 / remote 分发）+ 吸收上游内存/性能/UX 修复**。要点：
+  - watch.rs：采纳上游 poll_stop/retire/幂等订阅/knownCount/emit_main；远程轮询 `watch_remote_session` 重写到新架构上（幂等短路 + known_count baseline + poll_stop + 截断保留）
+  - lib.rs：上游 async 命令 + image_cache::externalize + known_count，叠加我们的 host 分发
+  - App.vue：上游 sessionScope 竞态守卫 + setTabMsgs/msgsLoaded 逐出机制，叠加我们的分页/兜底/load-error；onFocus 对分页窗口带 knownCount 校准
+  - PaneContent：上游 v-show 常驻列表结构 + 回填 FileExplorerView/分页 props/关注事件/sessionListError
+  - turn.rs：上游 hooks-reset 补卸载 fork 新增的 opencode watch 插件
+  - AGENTS/README：保留我们的协作规则，并入上游 tauri-dev-mcp 指引与新版结构（含三条新特性描述）
+- 结果：✅ `cargo test` 583 + `vitest` 1111（87 文件）+ `build` 全绿。**未重装 app**，等用户验收后再装。
+
 ### 2026-09-11 · opencode 接入 SQL 分页（用户主力 agent，本地+远程）
 
 - 背景：分页字节窗口引擎只覆盖文件型 JSONL（claude/codex/grok）；opencode 数据在 SQLite（message/part 行），用户反馈它才是主力 agent，要求接入。

@@ -596,6 +596,49 @@ button {
   background: color-mix(in srgb, var(--accent-soft) 42%, transparent);
 }
 
+/* 弹出菜单在壁纸模式下保留一层阅读底色，同时透出壁纸，避免菜单像不透明色块。 */
+:root.has-custom-background .mm-menu,
+:root.has-custom-background .mm-submenu,
+:root.has-custom-background .cm-menu,
+:root.has-custom-background .cc-plus-menu,
+:root.has-custom-background .cc-slash,
+:root.has-custom-background .cc-mention,
+:root.has-custom-background .es-pop,
+:root.has-custom-background .ct-scope-menu,
+:root.has-custom-background .new-menu,
+:root.has-custom-background .ctx-menu,
+:root.has-custom-background .git-branch-menu,
+:root.has-custom-background .set-dropdown-menu,
+:root.has-custom-background .export-menu,
+:root.has-custom-background .topbar-more-menu,
+:root.has-custom-background .window-menu-panel,
+:root.has-custom-background .window-menu-subpanel {
+  background: color-mix(in srgb, var(--surface) 78%, transparent) !important;
+}
+/* Prompt navigation is a dense, scrollable reading list. Retain a little of
+   the wallpaper while keeping prompt titles and timestamps legible. */
+:root.has-custom-background .locate-menu {
+  background: color-mix(in srgb, var(--surface) 95%, transparent) !important;
+}
+/* 命令与文件选择面板内容密度高，稍微提高底色以保证长列表可读性。 */
+:root.has-custom-background .cc-slash,
+:root.has-custom-background .cc-mention {
+  background: color-mix(in srgb, var(--surface) 90%, transparent) !important;
+}
+:root.has-custom-background .mm-item:hover:not(.disabled),
+:root.has-custom-background .mm-item.is-open,
+:root.has-custom-background .cm-item:hover:not(.off),
+:root.has-custom-background .cc-plus-item:hover,
+:root.has-custom-background .cc-slash-item.active,
+:root.has-custom-background .cc-mention-item.active,
+:root.has-custom-background .new-menu-item:hover,
+:root.has-custom-background .ctx-item:hover:not(:disabled),
+:root.has-custom-background .git-branch-menu-row:hover,
+:root.has-custom-background .set-dropdown-item:hover,
+:root.has-custom-background .window-menu-item:hover {
+  background: color-mix(in srgb, var(--surface-hover) 62%, transparent) !important;
+}
+
 /* 代码块（含 Shiki 的 !important 覆盖）也透出少量壁纸，同时保留足够的代码阅读底色。 */
 :root.has-custom-background .code-block,
 :root.has-custom-background .code-block.shiki,
@@ -5378,6 +5421,15 @@ body.is-tab-reordering * {
   visibility: hidden;
   pointer-events: none;
 }
+/* 列表层：SessionsView 是多根组件，v-show 需要一层单根宿主来承载 display:none。
+   排布必须和 .view-layer 一模一样，好让 .list-head + .scroll-area 两个子节点的
+   flex 行为跟没套这层时完全一致。 */
+.list-layer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .tui-layer {
   position: absolute;
   inset: 0;
@@ -5480,6 +5532,19 @@ body.is-tab-reordering * {
   font-size: 11px;
   color: var(--text-mute);
   font-variant-numeric: tabular-nums;
+}
+/* 超大块提示：标题右侧标注体积，说明这个块为什么默认折叠、为什么没有配色。 */
+.oversize-hint {
+  margin-left: auto;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* 已经有增删统计把空白吃掉了，这里只需要一点间距，否则两个 auto 会把它们撑开。 */
+.diff-stat + .oversize-hint {
+  margin-left: 6px;
 }
 .diff {
   margin: -10px -12px;
@@ -6074,6 +6139,232 @@ body.is-tab-reordering * {
 .set-row-control {
   flex-shrink: 0;
 }
+.set-data-actions {
+  display: inline-flex;
+  gap: 8px;
+}
+/* ---------------------------------------------------------------------------
+   存储面板。一条分段条 + 一份图例回答「谁把磁盘吃了」，配色沿用 /context 卡片：
+   蓝色族 = 清得掉，中性灰 = 用户自己的东西。悬停某一项时其余段淡出，图形与图例
+   的对应关系不用靠数颜色。
+   --------------------------------------------------------------------------- */
+.set-store-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.set-store-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.set-store-hero {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+  padding: 14px 16px 16px;
+  margin: 12px 0 4px;
+}
+.set-store-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.set-store-total {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.set-store-total-num {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.set-store-total-cap {
+  font-size: 12px;
+  color: var(--text-mute);
+}
+.set-store-bar {
+  display: flex;
+  gap: 1px;
+  height: 10px;
+  margin-top: 14px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--ctx-track);
+}
+.set-store-seg {
+  height: 100%;
+  min-width: 2px;
+  transition: opacity 0.15s ease;
+}
+.set-store-seg.dim {
+  opacity: 0.28;
+}
+.set-store-list {
+  margin-top: 6px;
+}
+.set-store-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px;
+  margin: 0 -8px;
+  border-radius: var(--radius-md);
+  transition: background 0.12s ease, opacity 0.15s ease;
+}
+.set-store-item + .set-store-item {
+  box-shadow: inset 0 1px 0 var(--border);
+}
+.set-store-item:hover {
+  background: var(--surface-hover);
+  box-shadow: none;
+}
+.set-store-item:hover + .set-store-item {
+  box-shadow: none;
+}
+.set-store-item.dim {
+  opacity: 0.45;
+}
+.set-store-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex: none;
+}
+.set-store-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.set-store-name {
+  font-size: 13px;
+  color: var(--text);
+}
+.set-store-path {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-store-metrics {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.set-store-bytes {
+  font-size: 12.5px;
+  color: var(--text);
+  min-width: 68px;
+  text-align: right;
+}
+.set-store-pct {
+  font-size: 11.5px;
+  color: var(--text-mute);
+  min-width: 34px;
+  text-align: right;
+}
+.set-store-nobtn {
+  width: 32px;
+  flex: none;
+}
+
+/* 诊断：两个进程的内存做成带刻度的卡片（4 GB = 后端记 warn 的线），
+   其余全是计数，做成等宽小方块，一眼扫完。 */
+.set-diag-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin: 12px 0 10px;
+}
+.set-diag-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+  padding: 12px 14px 13px;
+}
+.set-diag-card-label {
+  font-size: 12px;
+  color: var(--text-mute);
+}
+.set-diag-card-value {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.2;
+  margin-top: 3px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.set-diag-meter {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ctx-track);
+  overflow: hidden;
+  margin: 10px 0 7px;
+}
+.set-diag-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ctx-blue-2);
+  transition: width 0.3s ease;
+}
+.set-diag-meter-fill.warn {
+  background: var(--status-blocked);
+}
+.set-diag-meter-fill.high {
+  background: var(--status-error);
+}
+.set-diag-card-cap {
+  font-size: 11px;
+  color: var(--text-mute);
+}
+.set-diag-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(124px, 1fr));
+  /* 标签在别的语言下会折成两行，让所有行等高，免得末行凭空矮一截 */
+  grid-auto-rows: 1fr;
+  gap: 8px;
+}
+.set-diag-tile {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 9px 10px 10px;
+  min-width: 0;
+}
+.set-diag-tile-value {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.set-diag-tile-label {
+  font-size: 11px;
+  color: var(--text-mute);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+.set-icon-btn {
+  width: 32px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+}
 .set-row.disabled {
   cursor: not-allowed;
 }
@@ -6375,6 +6666,13 @@ body.is-tab-reordering * {
   margin-top: 14px;
   padding-top: 13px;
   border-top: 1px solid var(--border);
+}
+/* 「重新安装」图标按钮 + 主按钮：贴在一起，别吃 .set-hooks-action 那 20px 的分栏间距 */
+.set-hooks-action-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 .set-hooks-action-text {
   min-width: 0;
@@ -6723,18 +7021,35 @@ body.is-tab-reordering * {
   font-size: 11px;
 }
 
-/* ---- Updates tab：单卡片状态 + 一个主操作，取代一排按钮 ---- */
-.set-update-card {
+/* ---- Updates tab：版本状态 + Star 引导合成一张「关于」卡 ---- */
+.set-about-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.set-about-card.available {
+  border-color: color-mix(in srgb, var(--brand, #e8643c) 45%, var(--border));
+}
+.set-about-row {
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-2);
 }
-.set-update-card.available {
-  border-color: color-mix(in srgb, var(--brand, #e8643c) 45%, var(--border));
+/* 行间分隔线左右缩进，不顶到卡片边框 */
+.set-about-row + .set-about-row {
+  position: relative;
+}
+.set-about-row + .set-about-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  border-top: 1px solid var(--border);
+}
+.set-about-row.available {
   background: color-mix(in srgb, var(--brand, #e8643c) 7%, var(--surface-2));
 }
 .set-update-icon {
@@ -6748,7 +7063,7 @@ body.is-tab-reordering * {
   background: var(--surface-hover);
   color: var(--text-mute);
 }
-.set-update-card.available .set-update-icon {
+.set-about-row.available .set-update-icon {
   background: color-mix(in srgb, var(--brand, #e8643c) 16%, transparent);
   color: var(--brand, #e8643c);
 }
@@ -6828,6 +7143,84 @@ body.is-tab-reordering * {
 .set-update-notes svg {
   width: 13px;
   height: 13px;
+}
+
+/* ---- Updates tab：Star 引导那一行 + 赞赏收款码 ---- */
+.set-support-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.set-support-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.set-support-info {
+  flex: 1;
+  min-width: 0;
+}
+.set-support-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.set-support-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-mute);
+}
+.set-about-row .btn svg {
+  width: 13px;
+  height: 13px;
+}
+.set-donate-card {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+.set-donate-desc {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: var(--text-mute);
+  line-height: 1.5;
+}
+.set-donate-codes {
+  display: flex;
+  gap: 12px;
+  margin-top: 12px;
+}
+.set-donate-code {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  text-align: center;
+}
+.set-donate-code img {
+  display: block;
+  width: 100%;
+  max-width: 150px;
+  margin: 0 auto;
+  border-radius: 6px;
+}
+.set-donate-code figcaption {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-mute);
+}
+.set-donate-card .set-update-notes {
+  margin-top: 10px;
 }
 
 /* Settings custom dropdown — Geist-style menu, replaces native <select> */

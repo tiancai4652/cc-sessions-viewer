@@ -82,7 +82,6 @@ export interface PaneActions {
   /** 打开文件浏览器 tab（项目 cwd → view tab，与会话/git tab 同级）。 */
   openFileTab: (root?: string) => void
   loadMore: () => void
-  onListScroll: (scrollTop: number) => void
   batchDeleteSessions: () => void
   batchExportSessions: (kind: ExportKind) => void
   // —— WelcomeView ——
