@@ -49,6 +49,8 @@ watch(
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    // dismissable=false 的一次性警告（如回收站清理告知）必须点按钮，esc 不算数。
+    if (props.dismissable === false) return
     e.preventDefault()
     emit('cancel')
     return

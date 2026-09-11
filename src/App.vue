@@ -594,7 +594,9 @@ watch(openSession, (val, old) => {
       // 壳 tab（尚未装载 / 已被释放）同理：它手上是空的，等 ensureSessionTabLoaded
       // 读完会自己挂上。
       if (tab?.type === 'session' && tab.msgsLoaded && !tab.loadingMsgs) {
-        api.watchSession(tab.agent, val.path, tab.msgs.length).catch(() => {})
+        // 分页窗口（hasOlderMsgs）下 msgs.length 只是窗口大小，不是全量条数 ——
+        // 传给后端会把几千条旧消息当「新增」推回。此时不传，让后端自己建立基准。
+        api.watchSession(tab.agent, val.path, tab.hasOlderMsgs ? undefined : tab.msgs.length).catch(() => {})
       }
     }
   }
@@ -2174,7 +2176,7 @@ async function openChat(s: SessionMeta, requestedPiLeaf?: string) {
     try {
       // loadSessionTab 已经挂过 watcher 了；这里是幂等重入，只为兜住「加载期间用户
       // 又切走再切回」的时序。带上条数，后端不会再解析一遍。
-      await api.watchSession(openAgent, s.path, tab.msgs.length)
+      await api.watchSession(openAgent, s.path, tab.hasOlderMsgs ? undefined : tab.msgs.length)
       const ageMs = Date.now() - (s.modified ?? 0)
       if (ageMs >= 0 && ageMs < LIVE_FRESH_MS) {
         tab.liveTailing = true
@@ -2233,7 +2235,9 @@ async function loadSessionTab(
   // 把条数交给后端当基准，省掉后端为了建基准再整份解析一遍同一个文件（打开一个
   // 160 MB 的会话原本要解析两遍）。只给当前正在看的 tab 挂：后端同一时刻只追一个会话。
   if (tab.uiId === activeViewTabId.value) {
-    api.watchSession(sourceAgent, path, tab.msgs.length).catch(() => {})
+    // 分页窗口下 tab.msgs.length 不是全量条数：不传 knownCount，让后端整份解析建基准
+    // （一次后台成本，换取 append 切尾的正确性）。
+    api.watchSession(sourceAgent, path, tab.hasOlderMsgs ? undefined : tab.msgs.length).catch(() => {})
   }
 }
 
@@ -4161,7 +4165,7 @@ async function onFocus() {
         // 分页窗口（大会话）：整段重读会卡 UI 且丢掉已加载的更早页；
         // 增量更新由 watch 的 session:append 事件负责，这里带 knownCount 校准 baseline
         // 确保 watch 在跑，再做一次轻量即时检查。
-        await api.watchSession(activeTab.agent, activeTab.session.path, activeTab.msgs.length)
+        await api.watchSession(activeTab.agent, activeTab.session.path, undefined)
         await api.checkWatchedSession()
       } else {
         const oldLen = activeTab.msgs.length

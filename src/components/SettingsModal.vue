@@ -1037,7 +1037,7 @@ async function refreshTurnHooks() {
 </script>
 
 <template>
-  <div class="app-overlay" @keydown.esc="emit('close')">
+  <div class="app-overlay">
     <!-- 清理前的二次确认。z-index 比设置弹窗高，叠在它上面（见 style.css 的 .app-overlay-confirm） -->
     <ConfirmModal
       :show="storageConfirm.show"
