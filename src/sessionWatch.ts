@@ -13,6 +13,23 @@ import {
 
 export type WatchStatus = 'working' | 'done' | 'blocked' | 'failed' | 'idle' | 'unknown'
 
+// —— 关注项预设标记（2026-09-22）——
+// 固定 4 个彩色标记，右键菜单勾选；id 存进 WatchedSession.marks（localStorage），
+// 颜色与文案由前端常量 + i18n 提供，旧数据无 marks 字段自动兼容。
+export type WatchMarkId = 'important' | 'active' | 'done' | 'paused'
+
+export interface WatchMark {
+  id: WatchMarkId
+  color: string
+}
+
+export const WATCH_MARKS: readonly WatchMark[] = [
+  { id: 'important', color: '#e5484d' },
+  { id: 'active', color: '#3b82f6' },
+  { id: 'done', color: '#30a46c' },
+  { id: 'paused', color: '#8b8d98' },
+]
+
 export interface WatchedSession {
   id: string
   agent: Agent
@@ -21,6 +38,7 @@ export interface WatchedSession {
   projectKey: string
   title: string
   sessionId?: string
+  marks?: WatchMarkId[]
   createdAt: number
 }
 
@@ -263,6 +281,20 @@ export function renameWatchTitle(id: string, title: string): boolean {
   watchedSessions.value = next
   persistWatchedSessions()
   return true
+}
+
+/** 切换关注条目的预设标记（有则去掉、无则加上）。不存在则忽略。 */
+export function toggleWatchMark(id: string, mark: WatchMarkId) {
+  const index = watchedSessions.value.findIndex((item) => item.id === id)
+  if (index < 0) return
+  const current = watchedSessions.value[index].marks ?? []
+  const nextMarks = current.includes(mark)
+    ? current.filter((m) => m !== mark)
+    : [...current, mark]
+  const next = [...watchedSessions.value]
+  next[index] = { ...next[index], marks: nextMarks.length ? nextMarks : undefined }
+  watchedSessions.value = next
+  persistWatchedSessions()
 }
 
 /** 按 id 取消关注（关注列表行内取消用）。不存在则忽略。 */

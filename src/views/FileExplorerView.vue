@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { formatSize, renderText, formatTime } from '../format'
 import { highlightAllCodeBlocks, rehighlightAllCodeBlocks, canonicalLang, langLabel } from '../shikiHighlight'
+import { decorateCodeBlocks } from '../codeCopy'
 import { renderAllMermaid, resetMermaidForTheme } from '../mermaid'
 import { renderAllMath } from '../mathRender'
 import { theme } from '../settings'
@@ -84,9 +85,11 @@ function setLayout(v: 'row' | 'col') {
   }
 }
 
-// —— 右键菜单：条目（复制完整路径 / 本地 Finder 打开）+ 预览区（复制选中内容）——
+// —— 右键菜单：条目（编辑/重命名/复制完整路径/Finder/删除）+ 列表空白处（新建）+
+//    预览区（编辑/复制选中内容）—— position:fixed 跟随光标，点外部关闭 ——
 type FeCtxTarget =
   | { kind: 'entry'; entry: FileTreeEntry; fullPath: string }
+  | { kind: 'list' }
   | { kind: 'preview' }
 const feCtx = ref<{ x: number; y: number; target: FeCtxTarget } | null>(null)
 const feCtxEl = ref<HTMLElement>()
@@ -98,6 +101,10 @@ function openEntryContext(e: MouseEvent, entry: FileTreeEntry) {
     y: e.clientY,
     target: { kind: 'entry', entry, fullPath: joinPath(path.value, entry.name) },
   }
+}
+
+function openListContext(e: MouseEvent) {
+  feCtx.value = { x: e.clientX, y: e.clientY, target: { kind: 'list' } }
 }
 
 function openPreviewContext(e: MouseEvent) {
@@ -149,25 +156,96 @@ function pickCopySelection() {
   closeFeCtx()
 }
 
+/** 右键「编辑」：先加载文件，可编辑（文本类且未截断）才进编辑态，否则 toast 说明原因。 */
+function pickEdit() {
+  const target = feCtx.value?.target
+  if (target?.kind !== 'entry' || target.entry.isDir) return
+  closeFeCtx()
+  void editEntry(target.fullPath)
+}
+
+async function editEntry(full: string) {
+  selectedPath.value = full
+  await openFile(full)
+  if (editable.value) {
+    startEdit()
+    return
+  }
+  notifyErr(previewTruncated.value ? t('fileExplorer.editTooLarge') : t('fileExplorer.editUnsupported'))
+}
+
+function pickPreviewEdit() {
+  closeFeCtx()
+  startEdit()
+}
+
+function pickRename() {
+  const target = feCtx.value?.target
+  if (target?.kind !== 'entry') return
+  closeFeCtx()
+  startRename(target.entry)
+}
+
+function pickDelete() {
+  const target = feCtx.value?.target
+  if (target?.kind !== 'entry') return
+  closeFeCtx()
+  requestDelete(target.entry)
+}
+
+function pickNewFile() {
+  closeFeCtx()
+  startCreate('file')
+}
+
+function pickNewFolder() {
+  closeFeCtx()
+  startCreate('dir')
+}
+
 function onFeDocClick(e: MouseEvent) {
   if (feCtx.value && !feCtxEl.value?.contains(e.target as Node)) closeFeCtx()
 }
 onMounted(() => document.addEventListener('click', onFeDocClick))
 onUnmounted(() => document.removeEventListener('click', onFeDocClick))
 
-// —— 新建文件 / 文件夹（行内小弹窗填名字）——
-const createDialog = ref<{ kind: 'file' | 'dir'; name: string; busy: boolean; err: string } | null>(null)
-const createInput = ref<HTMLInputElement | null>(null)
+// —— 新建 / 重命名（同一个命名弹窗，mode 区分；重命名预填原名）——
+const nameDialog = ref<{
+  mode: 'create' | 'rename'
+  kind: 'file' | 'dir'
+  orig: string
+  name: string
+  busy: boolean
+  err: string
+} | null>(null)
+const nameInput = ref<HTMLInputElement | null>(null)
 
-function startCreate(kind: 'file' | 'dir') {
-  createDialog.value = { kind, name: '', busy: false, err: '' }
+function focusNameInput() {
   nextTick(() => {
-    createInput.value?.focus()
+    nameInput.value?.focus()
+    nameInput.value?.select()
   })
 }
 
-function cancelCreate() {
-  createDialog.value = null
+function startCreate(kind: 'file' | 'dir') {
+  nameDialog.value = { mode: 'create', kind, orig: '', name: '', busy: false, err: '' }
+  focusNameInput()
+}
+
+function startRename(entry: FileTreeEntry) {
+  nameDialog.value = {
+    mode: 'rename',
+    kind: entry.isDir ? 'dir' : 'file',
+    orig: entry.name,
+    name: entry.name,
+    busy: false,
+    err: '',
+  }
+  focusNameInput()
+}
+
+function cancelName() {
+  if (nameDialog.value && !nameDialog.value.busy) nameDialog.value = null
 }
 
 function nameInvalid(name: string): boolean {
@@ -177,8 +255,8 @@ function nameInvalid(name: string): boolean {
   return trimmed.includes('/') || trimmed.includes('\\')
 }
 
-async function confirmCreate() {
-  const dlg = createDialog.value
+async function confirmName() {
+  const dlg = nameDialog.value
   if (!dlg || dlg.busy) return
   const name = dlg.name.trim()
   if (nameInvalid(name)) {
@@ -187,6 +265,14 @@ async function confirmCreate() {
   }
   dlg.busy = true
   dlg.err = ''
+  if (dlg.mode === 'create') {
+    await confirmCreate(dlg, name)
+  } else {
+    await confirmRename(dlg, name)
+  }
+}
+
+async function confirmCreate(dlg: NonNullable<typeof nameDialog.value>, name: string) {
   const full = joinPath(path.value, name)
   try {
     await api.fileCreate(full, dlg.kind === 'dir')
@@ -197,7 +283,31 @@ async function confirmCreate() {
       if (fresh) selectedPath.value = full
       await openFile(full)
     }
-    createDialog.value = null
+    nameDialog.value = null
+  } catch (e) {
+    dlg.busy = false
+    dlg.err = String(e)
+  }
+}
+
+async function confirmRename(dlg: NonNullable<typeof nameDialog.value>, name: string) {
+  const oldFull = joinPath(path.value, dlg.orig)
+  const newFull = joinPath(path.value, name)
+  if (newFull === oldFull) {
+    nameDialog.value = null
+    return
+  }
+  const wasSelected = selectedPath.value === oldFull
+  try {
+    await api.fileRename(oldFull, newFull)
+    invalidateAll()
+    await loadDir(path.value)
+    if (wasSelected) {
+      // loadDir 会清掉选中与预览；改名不改内容，把选中指到新路径并重新打开。
+      selectedPath.value = newFull
+      await openFile(newFull)
+    }
+    nameDialog.value = null
   } catch (e) {
     dlg.busy = false
     dlg.err = String(e)
@@ -448,6 +558,8 @@ function afterPreview() {
   } else if (previewKind.value === 'code' || previewKind.value === 'text') {
     void highlightAllCodeBlocks(el)
   }
+  // 预览区代码块（md 围栏 + 整文件 code）加悬浮复制按钮，与聊天侧一致。
+  decorateCodeBlocks(el, 'pre.code-block')
 }
 
 watch(theme, () => {
@@ -489,11 +601,14 @@ watch(() => props.root, (newRoot) => {
         </template>
       </div>
       <div class="fe-actions">
-        <button class="fe-btn" :title="t('fileExplorer.newFile')" @click="startCreate('file')">
+        <!-- 新建入口带文字：纯图标按钮用户找不到（2026-09-10 纠正同款问题） -->
+        <button class="fe-btn fe-btn-labeled" :title="t('fileExplorer.newFile')" @click="startCreate('file')">
           <IconFile />
+          <span>{{ t('fileExplorer.newFile') }}</span>
         </button>
-        <button class="fe-btn" :title="t('fileExplorer.newFolder')" @click="startCreate('dir')">
+        <button class="fe-btn fe-btn-labeled" :title="t('fileExplorer.newFolder')" @click="startCreate('dir')">
           <IconFolder />
+          <span>{{ t('fileExplorer.newFolder') }}</span>
         </button>
         <button class="fe-btn" :disabled="isRoot" :title="t('fileExplorer.goUp')" @click="goUp">
           <IconArrowUp />
@@ -518,7 +633,7 @@ watch(() => props.root, (newRoot) => {
       </div>
     </header>
     <div class="fe-body" :class="layout">
-      <div class="fe-list">
+      <div class="fe-list" @contextmenu.prevent="openListContext">
         <div v-if="loading" class="fe-status">{{ t('fileExplorer.loading') }}</div>
         <div v-else-if="error" class="fe-status fe-error-status">{{ error }}</div>
         <div v-else-if="!entries || entries.length === 0" class="fe-status">
@@ -531,7 +646,7 @@ watch(() => props.root, (newRoot) => {
             class="fe-item"
             :class="{ active: selectedPath === joinPath(path, e.name) }"
             @click="openEntry(e)"
-            @contextmenu.prevent="openEntryContext($event, e)"
+            @contextmenu.prevent.stop="openEntryContext($event, e)"
           >
             <IconFolder v-if="e.isDir" class="fe-ico dir" />
             <IconFile v-else class="fe-ico" />
@@ -558,6 +673,16 @@ watch(() => props.root, (newRoot) => {
           :style="{ left: feCtx.x + 'px', top: feCtx.y + 'px' }"
         >
           <template v-if="feCtx.target.kind === 'entry'">
+            <button
+              v-if="!feCtx.target.entry.isDir"
+              class="fe-ctx-item"
+              @click="pickEdit"
+            >
+              {{ t('fileExplorer.edit') }}
+            </button>
+            <button class="fe-ctx-item" @click="pickRename">
+              {{ t('fileExplorer.rename') }}
+            </button>
             <button class="fe-ctx-item" @click="pickCopyPath">
               {{ t('fileExplorer.copyPath') }}
             </button>
@@ -568,15 +693,31 @@ watch(() => props.root, (newRoot) => {
             >
               {{ t('fileExplorer.revealFinder') }}
             </button>
+            <div class="fe-ctx-sep"></div>
+            <button class="fe-ctx-item fe-ctx-danger" @click="pickDelete">
+              {{ t('fileExplorer.delete') }}
+            </button>
           </template>
-          <button
-            v-else
-            class="fe-ctx-item"
-            :disabled="!previewSelectionText()"
-            @click="pickCopySelection"
-          >
-            {{ t('fileExplorer.copySelection') }}
-          </button>
+          <template v-else-if="feCtx.target.kind === 'list'">
+            <button class="fe-ctx-item" @click="pickNewFile">
+              {{ t('fileExplorer.newFile') }}
+            </button>
+            <button class="fe-ctx-item" @click="pickNewFolder">
+              {{ t('fileExplorer.newFolder') }}
+            </button>
+          </template>
+          <template v-else>
+            <button v-if="editable && !editMode" class="fe-ctx-item" @click="pickPreviewEdit">
+              {{ t('fileExplorer.edit') }}
+            </button>
+            <button
+              class="fe-ctx-item"
+              :disabled="!previewSelectionText()"
+              @click="pickCopySelection"
+            >
+              {{ t('fileExplorer.copySelection') }}
+            </button>
+          </template>
         </div>
         <div class="fe-preview-tools" v-if="previewKind === 'markdown' || previewKind === 'code' || previewKind === 'text'">
           <template v-if="!editMode">
@@ -585,11 +726,12 @@ watch(() => props.root, (newRoot) => {
             </span>
             <button
               v-else
-              class="fe-btn fe-edit-btn"
+              class="fe-btn fe-btn-labeled fe-edit-btn"
               v-tooltip="t('fileExplorer.edit')"
               @click="startEdit"
             >
               <IconPencil />
+              <span>{{ t('fileExplorer.edit') }}</span>
             </button>
           </template>
           <template v-else>
@@ -644,27 +786,31 @@ watch(() => props.root, (newRoot) => {
       </div>
     </div>
 
-    <!-- 新建文件 / 文件夹命名弹窗 -->
-    <div v-if="createDialog" class="app-overlay" @click.self="cancelCreate">
+    <!-- 新建 / 重命名命名弹窗（同一个弹窗，mode 区分标题与提交动作） -->
+    <div v-if="nameDialog" class="app-overlay" @click.self="cancelName">
       <div class="modal rename-modal">
-        <h3>{{ createDialog.kind === 'file' ? t('fileExplorer.newFileTitle') : t('fileExplorer.newFolderTitle') }}</h3>
+        <h3>
+          {{ nameDialog.mode === 'rename'
+            ? t('fileExplorer.renameTitle')
+            : (nameDialog.kind === 'file' ? t('fileExplorer.newFileTitle') : t('fileExplorer.newFolderTitle')) }}
+        </h3>
         <input
-          ref="createInput"
-          v-model="createDialog.name"
+          ref="nameInput"
+          v-model="nameDialog.name"
           type="text"
           class="rename-input"
-          :placeholder="createDialog.kind === 'file' ? 'notes.txt' : 'my-folder'"
-          :disabled="createDialog.busy"
+          :placeholder="nameDialog.kind === 'file' ? 'notes.txt' : 'my-folder'"
+          :disabled="nameDialog.busy"
           spellcheck="false"
-          @keydown.enter.prevent="confirmCreate"
-          @keydown.esc.prevent="cancelCreate"
+          @keydown.enter.prevent="confirmName"
+          @keydown.esc.prevent="cancelName"
         />
-        <div v-if="createDialog.err" class="fe-dialog-err">{{ createDialog.err }}</div>
+        <div v-if="nameDialog.err" class="fe-dialog-err">{{ nameDialog.err }}</div>
         <div class="modal-actions">
-          <button class="btn" :disabled="createDialog.busy" @click="cancelCreate">
+          <button class="btn" :disabled="nameDialog.busy" @click="cancelName">
             {{ t('common.cancel') }}
           </button>
-          <button class="btn primary" :disabled="createDialog.busy" @click="confirmCreate">
+          <button class="btn primary" :disabled="nameDialog.busy" @click="confirmName">
             {{ t('common.ok') }}
           </button>
         </div>
@@ -733,6 +879,13 @@ watch(() => props.root, (newRoot) => {
 }
 .fe-btn:hover { background: var(--surface-hover); }
 .fe-btn:disabled { opacity: 0.4; cursor: default; }
+/* 带文字按钮（新建/编辑）：纯图标按钮用户找不到（2026-09-10 纠正） */
+.fe-btn-labeled {
+  gap: 5px;
+  padding: 4px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
 /* 布局切换分段控件：带文字（左右 | 上下），比纯图标按钮显眼 */
 .fe-layout-switch {
   display: flex;
@@ -782,6 +935,12 @@ watch(() => props.root, (newRoot) => {
 }
 .fe-ctx-item:hover:not(:disabled) { background: var(--surface-hover); }
 .fe-ctx-item:disabled { color: var(--text-mute); cursor: default; opacity: 0.55; }
+.fe-ctx-danger { color: var(--danger, #e53e3e); }
+.fe-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
 .fe-body {
   display: flex;
   flex: 1;
@@ -855,6 +1014,10 @@ watch(() => props.root, (newRoot) => {
   padding: 16px;
   background: var(--surface);
   position: relative;
+  /* 全局 .app 是 user-select:none；预览内容（md/code/text）必须能选中复制（2026-09-22）。
+     右键「复制选中」菜单依赖 getSelection，不解禁它永远置灰。 */
+  user-select: text;
+  -webkit-user-select: text;
 }
 .fe-preview-tools {
   position: absolute;

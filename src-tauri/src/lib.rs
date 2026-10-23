@@ -2116,6 +2116,127 @@ fn file_delete(path: String, host: Option<String>) -> Result<(), String> {
     crate::trash::soft_delete_file(&path)
 }
 
+/// 取路径的父目录（字符串级，同时认 `/` 与 `\`，兼容远程 Windows 路径）。根级返回空串。
+fn parent_of(path: &str) -> Option<&str> {
+    path.rsplit_once(['/', '\\']).map(|(parent, _)| parent)
+}
+
+/// 重命名前置校验：非空、与原名不同、仅限同目录。纯函数，供单测。
+fn validate_rename_paths(path: &str, new_path: &str) -> Result<(), String> {
+    if path.trim().is_empty() || new_path.trim().is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if path == new_path {
+        return Err("新名称与原名称相同".to_string());
+    }
+    match (parent_of(path), parent_of(new_path)) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        _ => Err("只能在同目录内重命名".to_string()),
+    }
+}
+
+/// 重命名文件 / 目录（同目录改名）。本地 fs / 远程 SSH 按 host 分发。
+#[tauri::command]
+fn file_rename(path: String, new_path: String, host: Option<String>) -> Result<(), String> {
+    let host = host.filter(|h| !h.is_empty());
+    file_rename_impl(&path, &new_path, host.as_deref())
+}
+
+fn file_rename_impl(path: &str, new_path: &str, host: Option<&str>) -> Result<(), String> {
+    validate_rename_paths(path, new_path)?;
+    if let Some(host_id) = host {
+        return remote::remote_file_rename(host_id, path, new_path);
+    }
+    let src = PathBuf::from(path);
+    if !src.exists() {
+        return Err("文件不存在".to_string());
+    }
+    let dst = PathBuf::from(new_path);
+    if dst.exists() {
+        return Err("目标已存在".to_string());
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "父目录不存在".to_string())?;
+    if !parent.is_dir() {
+        return Err("父目录不存在".to_string());
+    }
+    fs::rename(&src, &dst).map_err(|e| format!("Failed to rename: {e}"))
+}
+
+#[cfg(test)]
+mod file_rename_tests {
+    use super::{file_rename_impl, parent_of, validate_rename_paths};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ccsv-rename-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parent_of_handles_both_separators() {
+        assert_eq!(parent_of("/a/b/c.txt"), Some("/a/b"));
+        assert_eq!(parent_of(r"C:\a\b.txt"), Some(r"C:\a"));
+        assert_eq!(parent_of("C:\\a/b.txt"), Some("C:\\a"));
+        assert_eq!(parent_of("/file.txt"), Some(""));
+        assert_eq!(parent_of("noslash"), None);
+    }
+
+    #[test]
+    fn validate_accepts_same_dir_and_rejects_others() {
+        assert!(validate_rename_paths("/a/b/old", "/a/b/new").is_ok());
+        assert!(validate_rename_paths("/a/b/old", "/a/c/new").is_err());
+        assert!(validate_rename_paths("/a/b/old", "/a/b/old").is_err());
+        assert!(validate_rename_paths("/a/b/old", "  ").is_err());
+        assert!(validate_rename_paths("", "/a/b/new").is_err());
+    }
+
+    #[test]
+    fn renames_file_on_disk() {
+        let dir = temp_dir();
+        let src = dir.join("old.txt");
+        let dst = dir.join("new.txt");
+        fs::write(&src, "hello").unwrap();
+        file_rename_impl(
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "hello");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_source_and_existing_target() {
+        let dir = temp_dir();
+        let missing = dir.join("missing.txt");
+        let dst = dir.join("new.txt");
+        assert!(file_rename_impl(
+            missing.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            None
+        )
+        .is_err());
+
+        fs::write(dir.join("old.txt"), "a").unwrap();
+        fs::write(&dst, "b").unwrap();
+        assert!(file_rename_impl(
+            dir.join("old.txt").to_str().unwrap(),
+            dst.to_str().unwrap(),
+            None
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "b");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 // ---- CLI 环境检测 ----
 
 #[tauri::command]
@@ -3058,6 +3179,7 @@ pub fn run() {
             file_create,
             file_write_text,
             file_delete,
+            file_rename,
             watch_session,
             unwatch_session,
             check_watched_session,

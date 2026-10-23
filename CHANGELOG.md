@@ -6,6 +6,20 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ---
 
+## [Unreleased]
+
+### Features
+
+- **File explorer create/edit made discoverable, plus full context menu** — the toolbar's "New file" / "New folder" and the preview's "Edit" controls now show text labels instead of bare icons; right-click a file for Edit / Rename / Copy path / Finder / Delete, a folder for Rename / Copy path / Finder / Delete, blank list space for New file / New folder, and a preview for Edit / Copy selection. Rename runs through a new `file_rename` backend command (same-directory only, local filesystem and remote SSH alike).
+- **Preset marks for watched sessions** — right-click a watch-list entry to toggle four fixed colored marks (Important / In progress / Done / Paused); entries show small colored dot badges, persisted in localStorage.
+- **Selectable, copyable previews for every file type** — markdown / code / plain-text previews now allow text selection (the app-wide `user-select: none` no longer applies there), the context-menu "Copy selection" item works for all of them, and previewed code blocks get the same hover copy button as chat.
+
+### Bug Fixes
+
+- **Watch entries now reliably open in the terminal** — clicking a local watch item always resumes into the embedded terminal instead of focusing a lingering read-only/GUI-chat view tab; a conflicting GUI chat tab (which holds the backend exclusive lease) is closed automatically; when the terminal genuinely cannot open (unknown working directory, or legacy entries missing a session id — the raw watch id no longer leaks into the backend session-id validation), the app falls back to the read-only view with an explanatory toast. Remote watch entries keep opening the read-only view as designed.
+
+---
+
 ## [v0.3.27]
 
 ### Features

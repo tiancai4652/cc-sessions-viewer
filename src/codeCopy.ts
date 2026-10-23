@@ -25,10 +25,15 @@ function codeOf(wrap: HTMLElement): string {
   return pre.querySelector('code')?.textContent ?? pre.textContent ?? ''
 }
 
-/** 给 root 里所有 markdown 围栏代码块加上「悬停复制」按钮（幂等，可反复调用）。 */
-export function decorateCodeBlocks(root: HTMLElement | null): void {
+/** 给 root 里所有 markdown 围栏代码块加上「悬停复制」按钮（幂等，可反复调用）。
+ *  selector 默认只认 `.text-run pre.code-block`（避开聊天 tool-use 的 inline 卡片）；
+ *  文件预览区所有 pre.code-block 都是纯内容，传 'pre.code-block' 全量装饰。 */
+export function decorateCodeBlocks(
+  root: HTMLElement | null,
+  selector = '.text-run pre.code-block',
+): void {
   if (!root) return
-  const blocks = root.querySelectorAll<HTMLPreElement>('.text-run pre.code-block')
+  const blocks = root.querySelectorAll<HTMLPreElement>(selector)
   blocks.forEach((pre) => {
     const parent = pre.parentElement
     if (!parent || parent.classList.contains('code-wrap')) return // 已包裹 → 跳过

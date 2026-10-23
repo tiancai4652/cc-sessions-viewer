@@ -1,64 +1,72 @@
 # PRD · 需求契约
 
-> 由产品经理与用户讨论确认后定稿（2026-09-10）。会随讨论演化。
+> 由产品经理与用户讨论确认后定稿（2026-09-22）。会随讨论演化。
 > 与 `AGENTS.md`（不变项）互补：本文件管"需求与走向"，`AGENTS.md` 只存不会变的东西。
 
 ## 一句话定位
 
-sessions-viewer 是 macOS 桌面端（Tauri 2）统一浏览/查看/回收本地与远程主机 coding agent 会话与项目文件的工具；本轮迭代聚焦会话读取性能、关注状态与打开路径两处 bug、以及一批文件浏览/关注列表交互补齐。
+sessions-viewer 是 macOS 桌面端（Tauri 2）统一浏览/查看/回收本地与远程主机 coding agent 会话与项目文件的工具；本轮迭代聚焦三件体验修复：终端打开必达、关注项标记、预览区全类型可选中复制。
 
 ## 需求来源
 
-`needs/20260910`（用户验收 20260902 迭代后提出的 10 条，其中 ⑤⑩ 为上轮验收反馈修正）。原始 10 条合并为 9 个工作项（原 ①② 同根因合并）。
+`needs/20260922`（用户使用 20260910 迭代后提出的 3 条）+ `needs/20260925`（验收窗口期追加：文件浏览器新建/编辑入口不显眼）。
 
 ## 解决的问题
 
-- 点击会话 = Rust 端一次性全量解析整个 JSONL 传前端，大会话卡顿甚至卡死（几百 MB 会话完全打不开）
-- 关注会话后状态一直显示空闲（hook 信号不可靠时无兜底）
-- 本机 opencode 会话从关注列表点开，落在该目录的会话列表而非会话页
-- 文件浏览缺少右键复制路径 / Finder 打开；布局切换按钮是纯图标，用户找不到
-- 关注列表不能拖拽排序；ChatView 没有关注入口；预览区不能右键复制选中；关注面板高度固定
+- 点关注项/会话期望进终端，实际却打开 view 界面（ChatView），或终端根本开不出来
+- 关注列表没有任何标记能力，条目多了分不清轻重缓急
+- 非 markdown 文件的预览区选不中文字（右键"复制选中"永远置灰）——根因是全局 `user-select: none` 没在预览区解禁
 
-## 功能范围（本轮 9 项）
+## 功能范围（本轮 3 项）
 
-1. **会话读取性能**（原 ①②）
-   - 打开会话只解析**尾部 ~200 条**消息，ChatView 向上滚动按需加载更早批次（分页）
-   - 解析结果缓存（按 path+mtime+size 失效），二次打开秒开
-   - 单条超大消息（如几十 MB tool output）后端截断载荷 + 前端折叠展示，不整条传输
-   - 远程主机同样受益（避免整文件 cat/scp；可按字节窗口取尾部）
-   - 必须保持现有实时 tail（watch_session）行为：新消息照常追加到已加载窗口
-2. **关注状态修复**：hook 信号优先，新增**文件活动兜底**——transcript 文件近 15s 有写入 = working，持续无写入 = idle；本地/远程统一（远程本无 hook，兜底同时解决远程永远 unknown）
-3. **关注项打开必达**（原 ⑩，本机 opencode 场景）：点击关注项必须直达会话内容（优先聚焦已有该会话的 tab：终端或 ChatView），失败回落 ChatView 只读回放，绝不落在会话列表；排查 `openOrFocusTui` 对 opencode 的静默失败路径
-4. **文件浏览右键菜单**：复制完整路径（本地/远程都支持）；本地额外「在 Finder 中打开」（`open -R`）；文件与文件夹都支持；零新依赖
-5. **布局切换显眼化**（原 ⑤）：改成**带文字的分段控件**（左右 | 上下）放工具栏显眼位；默认左右
-6. **关注列表拖拽排序**：会话条目可上下拖拽，顺序持久化 localStorage
-7. **ChatView 关注按钮**：工具栏加关注/取关，复用列表同款逻辑与 20 条上限，状态双向同步
-8. **预览区右键复制选中内容**：有选中 → 复制选中；无选中置灰；文本/代码/markdown 渲染区适用
-9. **关注面板高度可拉伸**：底部拖拽手柄，高度持久化 localStorage
+1. **终端优先打开**（用户已确认方案：终端优先）
+   - 本机关注项点击：一律 resume 进内嵌终端，不再"已有 view tab 就聚焦 view"
+   - 该会话若开着 GUI chat tab（持有后端独占锁，会导致 TUI spawn 失败）→ 自动关闭它再开终端
+   - 只读 session tab 不持锁，保留不动
+   - 终端真开不了（cwd 未知 / 旧关注项缺 sessionId）→ 落 view 兜底 + 明确 toast 说明原因（保留"必达"契约：绝不落在会话列表）
+   - 修复 `sessionId: item.sessionId || item.id` 把含 `\0` 的 watchId 当 sessionId 传后端被校验拒绝的 bug
+   - 远程关注项走 view 是已批准设计，不动
+2. **关注项预设标记**（用户已确认方案：预设标记）
+   - 固定 4 个彩色标记：重要（红）/ 进行中（蓝）/ 完成（绿）/ 搁置（灰）
+   - 关注条目右键菜单勾选/取消标记；条目上显示彩色小圆点徽章
+   - 数据存 `WatchedSession.marks?`（localStorage `sessionWatch:v1`，纯前端，旧数据自动兼容）
+   - 仅标记展示与存储，不参与排序/过滤（非目标）
+3. **预览区全类型可选中复制 + 代码块悬浮复制按钮**（用户已确认方案：顺带加按钮）
+   - `.fe-preview` 解禁 `user-select: text`，markdown/code/text 预览都能拖选，右键"复制选中"生效
+   - 复用 `decorateCodeBlocks`（加可选 selector 参数，默认行为不变），给预览区代码块（md 围栏 + 整文件 code）加与聊天界面一致的悬浮复制按钮
+4. **文件浏览器新建/编辑入口显眼化 + 右键菜单补齐**（用户确认选项 B，2026-09-25 追加）
+   - 顶栏「新建文件」「新建文件夹」、预览区「编辑」改带文字按钮（纯图标用户找不到，同 2026-09-10 纠正）
+   - 右键菜单：文件 = 编辑/重命名/复制路径/Finder/删除；文件夹 = 重命名/复制路径/Finder/删除；列表空白处 = 新建文件/新建文件夹；预览区 = 编辑（可编辑时）/复制选中
+   - 重命名走新后端命令 `file_rename`（同目录、源存在/目标不存在，本地 fs + 远程 SSH 分发，零新依赖）；命名弹窗 create/rename 共用
 
 ## 非目标
 
-- 不做会话内容的数据库化/索引化存储
+- 不做自定义文字标签（用户选了预设标记）
+- 标记不参与排序/过滤/统计
+- 远程关注项的打开语义不变（保持 view）
 - 不重打包 app（用户自行验收）
 
 ## 第一个检查点（最小可演示里程碑）
 
-9 项全部实现，`cargo test` + `npm run build`（vue-tsc）+ `npm run test:run` 全绿，无回归。
+4 项全部实现，`npm run build`（vue-tsc）+ `npm run test:run` + `cargo test`（第 4 项含 Rust 改动）全绿，无回归。
 
 ## 研究结论清单（engineer 开工必读）
 
-> PM 已完成两轮代码摸底，结论落盘如下，engineer 实现前**必须**先读；实现中新增研究也在此登记。
+> PM 已完成一轮代码摸底，结论落盘如下，engineer 实现前**必须**先读；实现中新增研究也在此登记。
 
 | 研究主题 | 一句话结论 |
 | --- | --- |
-| 会话读取链路 | 点击会话 → `App.vue:2129 loadSessionTab` → `api.readSession`（`src/api.ts:147`）→ Rust `read_session`（`lib.rs:323`）→ `resolve_source().read_session_at` → 各 agent `read()` 全量逐行 serde 解析成 `Vec<Msg>` 一次返回，无上限/截断/分页 |
-| 可复用机制 | `watch_session` 增量 tail（`watch.rs:134`，notify + 2s 轮询，mtime+size 指纹短路 `watch.rs:408`）；`scan()` 前缀启发式 + rayon + `SCAN_CACHE`（`claude.rs:1293`）；`read_text_file` 的 maxBytes+truncated 模式（`lib.rs:1960`）；远程 `with_temp`/`cat_to_temp` 全量中转（`host_source.rs:215`，分页后应改为字节窗口） |
-| 运行状态判定 | 列表 badge 数据源 = CLI turn hook 信号（`turn.rs:534 install_turn_hooks` → signal 文件 → emit `terminal-turn://state` → `sessionWatch.ts:294` 映射 started/working/completed/done）；hook 只装本机、会话启动早于装 hook / turn 开始早于关注 → 永远 idle；远程无 hook 永远 unknown（`sessionWatch.ts:159-167`） |
-| 关注列表结构 | 扁平数组 `WatchedSession`（`sessionWatch.ts:15-24`），localStorage `sessionWatch:v1`，上限 20，按 createdAt 倒序固定排（`SidebarWatchList.vue:18-26`），无拖拽、无高度调节（collapsed 折叠除外） |
-| 关注项打开路径 | `App.vue:2289 openWatchSession`：本机 → `openOrFocusTui`（`terminals.ts:1666`，resume 进终端 tab）；远程 → `openChat` 直达 ChatView；用户报告本机 **opencode** 落在会话列表 = openOrFocusTui 静默失败回落，需排查并保证必达 |
-| 文件浏览器 | 无右键菜单（全 src 仅 SessionsView 有 contextmenu 先例 `SessionsView.vue:646`）；预览 markdown v-html / code shiki pre / 纯文本 pre（`FileExplorerView.vue:522-536`），原生 getSelection 可用；布局切换现为主工具栏第 5 个纯图标按钮（`FileExplorerView.vue:434-441`），key `fileExplorer.layout`，默认 row |
-| 剪贴板 | `navigator.clipboard` 仓库已广泛使用（`codeCopy.ts:61`、`ChatView.vue:982`、`App.vue:2876` 等），零新依赖 |
+| 终端打开调用链 | 关注列表 → `App.vue openWatchSession`(:2451)；列表/ChatView resume → `resumeHere`(:3774)；两者汇入 `openOrFocusTui`（`terminals.ts:1729`）→ `pty_spawn`（`lib.rs:1057`）→ `pty::spawn`（独占租约 `runtime.rs:55`） |
+| 落 view 的分支 | `openWatchSession`：本机项已有 view tab → 聚焦 view(:2527)；cwd 未知 → openChat 兜底(:2531)；远程项 → 永远 openChat(:2550，已批准设计)；`sessionId: item.sessionId \|\| item.id`(:2539) 旧数据传 watchId（含 `\0`）后端校验必拒 |
+| 独占锁范围 | `runtime.rs:55` 只由 GUI chat（Gui owner）与内嵌终端（Tui owner）持有；只读 session tab 不持锁 → 终端优先只需关冲突的 GUI chat tab |
+| 关 tab 复用点 | `removeViewTab(uiId)`（`viewTabs.ts:266`）正确释放 chat 子进程与 pane 激活态，可直接 `await Promise.all` |
+| 关注列表现状 | `SidebarWatchList.vue` 无任何 contextmenu；现有右键菜单三种模式中"组件内 fixed 浮层"（`FileExplorerView.vue:87-156` + `.fe-ctx-menu` 样式 :760）最轻，直接复刻 |
+| 关注项数据 | `WatchedSession`（`sessionWatch.ts:16`）localStorage `sessionWatch:v1`；加可选 `marks` 字段自动兼容旧数据；更新函数仿 `renameWatchTitle`(:256) |
+| 预览选不中根因 | `style.css:429` 全局 `.app { user-select: none }`，FileExplorerView 全文件无 user-select 解禁；聊天侧 `.chat-scroll`(:3036) 已有解禁先例；右键"复制选中"菜单上一迭代已做好（`FileExplorerView.vue:103-150`），选中解禁后即生效 |
+| 代码块复制按钮 | `codeCopy.ts decorateCodeBlocks` 只认 `.text-run pre.code-block`（为避开聊天 tool-use 卡片）；文件预览所有 `pre.code-block` 都是内容 → 加可选 selector 参数复用；`.code-wrap`/`.code-copy` 样式全局已有 |
 
-## 确认状态
+## UI/UX 设计决策
 
-**已确认（2026-09-10，用户：确认）**
+- 标记徽章：条目标题旁 8px 彩色圆点（多标记并列），hover title 显示标记名——沿用关注列表极简行风格，不引入新组件
+- 右键菜单：复刻 `.fe-ctx-menu` 浮层样式（surface 背景 + 边框 + 阴影），标记项 = 色点 + 名称 + 勾选态，与文件浏览器右键菜单视觉一致
+- 预览代码块复制按钮：完全复用聊天侧 `.code-wrap > .code-copy` 悬浮按钮（样式与交互零新设计）

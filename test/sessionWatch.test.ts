@@ -10,6 +10,7 @@ import {
   resetSessionWatchForTests,
   restoreSessionWatchFromStorageForTests,
   toggleWatch,
+  toggleWatchMark,
   turnEventToWatchStatus,
   watchId,
   watchRuntime,
@@ -122,6 +123,28 @@ describe('sessionWatch', () => {
     expect(renameWatchTitle(id, '   ')).toBe(false)
     expect(renameWatchTitle(id, 'Deploy fix')).toBe(false)
     expect(renameWatchTitle('nope', 'X')).toBe(false)
+  })
+
+  it('toggles preset marks on a watched item and persists them', () => {
+    toggleWatch({
+      agent: 'codex',
+      hostId: null,
+      path: '/tmp/marked.jsonl',
+      projectKey: 'proj-m',
+      title: 'Marked',
+    })
+    const id = watchId('codex', null, '/tmp/marked.jsonl')
+    toggleWatchMark(id, 'important')
+    toggleWatchMark(id, 'done')
+    expect(watchedSessions.value[0].marks).toEqual(['important', 'done'])
+    expect(localStorage.getItem('sessionWatch:v1')).toContain('important')
+    // 再点一次取消；全部取消后 marks 清空
+    toggleWatchMark(id, 'important')
+    expect(watchedSessions.value[0].marks).toEqual(['done'])
+    toggleWatchMark(id, 'done')
+    expect(watchedSessions.value[0].marks).toBeUndefined()
+    // 不存在 id 静默忽略
+    toggleWatchMark('nope', 'important')
   })
 
   it('removes a watched item by id and clears its runtime', () => {

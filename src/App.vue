@@ -2518,31 +2518,47 @@ async function openWatchSession(item: WatchedSession) {
     codexArchived: false,
   }
 
-  // 本机关注项沿用原语义：resume 进内嵌终端（openOrFocusTui 内部按 sessionPath 去重，
-  // 同会话已有终端就 focus，绝不新开 —— 也避免撞后端独占锁）。
+  // 本机关注项语义（2026-09-22 终端优先）：一律 resume 进内嵌终端，不再
+  // 「已有 view tab 就聚焦 view」。openOrFocusTui 内部按 sessionPath 去重，同会话已有
+  // 终端就 focus。唯一真冲突是 GUI chat tab —— 它持有后端独占锁（TUI spawn 会报
+  // "already open in GUI chat"），先自动关掉再开终端；只读 session tab 不持锁，保留不动。
   if (item.hostId === null) {
-    // 已有指向该会话的 view tab（只读 / GUI chat）→ openChat 会聚焦它，优先于开终端；
-    // cwd 未知（项目列表没对上 / 旧版关注项格式）时 openOrFocusTui 会因 `!cwd` 静默返回，
-    // 用户就落在该目录的会话列表 —— 两种情况都走 openChat 兜底直达会话内容页。
-    const hasViewTab = findViewTab(t =>
-      (t.type === 'session' && t.session?.path === item.path) ||
-      (t.type === 'chat' && (t.sourceSession?.path === item.path || (!!item.sessionId && t.chatSession?.sessionId === item.sessionId)))
-    )
-    if (hasViewTab || !cwd) {
+    if (!item.sessionId) {
+      // 旧版关注项没存 sessionId：终端 resume 无法定位会话（watchId 含 \0 过不了后端
+      // 校验），落 view 兜底并说明原因。
+      notify(t('toast.watchOpenNoSessionId'), true)
       await openChat(meta)
       return
+    }
+    if (!cwd) {
+      // cwd 未知（项目列表没对上）时终端 spawn 过不了目录校验，落 view 兜底并说明原因。
+      notify(t('toast.watchOpenNoCwd'), true)
+      await openChat(meta)
+      return
+    }
+    const leaseHolders = viewTabs.value.filter(
+      (t) =>
+        !!t.chatSession &&
+        (t.chatSession.sessionId === item.sessionId ||
+          t.sourceSession?.path === item.path ||
+          t.session?.path === item.path),
+    )
+    if (leaseHolders.length) {
+      await Promise.all(leaseHolders.map((t) => removeViewTab(t.uiId)))
     }
     try {
       await openOrFocusTui({
         agent: item.agent,
         projectKey: activeProject.value?.dirName ?? activeDir.value ?? '',
-        sessionId: item.sessionId || item.id,
+        sessionId: item.sessionId,
         sessionPath: item.path,
         title: meta.title,
         cwd,
       })
     } catch (e) {
-      notify(`${e}`, true)
+      // 终端真开不了 → 落 view 兜底（必达契约：绝不落在会话列表），并给用户明确原因。
+      notify(t('toast.watchOpenTerminalFailed', { e: String(e) }), true)
+      await openChat(meta)
     }
     return
   }

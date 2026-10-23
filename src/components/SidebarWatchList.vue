@@ -4,13 +4,16 @@ import { t } from '../i18n'
 import { shortName } from '../format'
 import { IconClose, IconGripVertical, IconPencil } from './icons'
 import {
+  WATCH_MARKS,
   removeWatch,
   renameWatchTitle,
   reorderWatch,
+  toggleWatchMark,
   watchDisplayOrder,
   watchedSessions,
   watchRuntime,
   watchItemIsCurrent,
+  type WatchMarkId,
   type WatchedSession,
 } from '../sessionWatch'
 import WatchStatusBadge from './WatchStatusBadge.vue'
@@ -24,6 +27,37 @@ const items = computed(() =>
     status: watchRuntime.value[item.id]?.status ?? 'idle',
   })),
 )
+
+// —— 右键菜单：给关注项打预设标记（仿 FileExplorerView 的 fixed 浮层模式）——
+const watchCtx = ref<{ x: number; y: number; itemId: string } | null>(null)
+const watchCtxEl = ref<HTMLElement | null>(null)
+const ctxItem = computed(() =>
+  watchCtx.value ? watchedSessions.value.find((i) => i.id === watchCtx.value?.itemId) : undefined,
+)
+
+function markLabel(id: WatchMarkId): string {
+  return t(`watch.mark.${id}`)
+}
+
+function openWatchCtx(item: WatchedSession, e: MouseEvent) {
+  if (editingId.value === item.id) return
+  watchCtx.value = { x: e.clientX, y: e.clientY, itemId: item.id }
+}
+
+function pickMark(mark: WatchMarkId) {
+  if (!watchCtx.value) return
+  toggleWatchMark(watchCtx.value.itemId, mark)
+}
+
+function closeWatchCtx() {
+  watchCtx.value = null
+}
+
+function onWatchDocClick(e: MouseEvent) {
+  if (watchCtx.value && !watchCtxEl.value?.contains(e.target as Node)) closeWatchCtx()
+}
+onMounted(() => document.addEventListener('click', onWatchDocClick))
+onUnmounted(() => document.removeEventListener('click', onWatchDocClick))
 
 const editingId = ref<string | null>(null)
 const editValue = ref('')
@@ -311,6 +345,7 @@ function openItem(item: WatchedSession) {
         class="sidebar-watch-row"
         :class="{ renaming: editingId === item.id, current: watchItemIsCurrent(item), dragging: dragId === item.id }"
         :data-id="item.id"
+        @contextmenu.prevent="openWatchCtx(item, $event)"
       >
         <template v-if="editingId === item.id">
           <input
@@ -343,6 +378,15 @@ function openItem(item: WatchedSession) {
           >
             {{ shortName(item.title || item.path) }}
           </button>
+          <span class="sidebar-watch-marks">
+            <span
+              v-for="m in WATCH_MARKS.filter((mk) => item.marks?.includes(mk.id))"
+              :key="m.id"
+              class="sidebar-watch-mark-dot"
+              :style="{ background: m.color }"
+              :title="markLabel(m.id)"
+            ></span>
+          </span>
           <span v-if="watchItemIsCurrent(item)" class="sidebar-watch-current">
             {{ t('watch.viewing') }}
           </span>
@@ -373,5 +417,29 @@ function openItem(item: WatchedSession) {
       :title="t('watch.sidebar.resize')"
       @pointerdown="onResizeStart"
     ></div>
+    <!-- 右键打标记浮层（position:fixed 跟随光标，点外部关闭） -->
+    <div
+      v-if="watchCtx"
+      ref="watchCtxEl"
+      class="watch-ctx-menu"
+      :style="{ left: watchCtx.x + 'px', top: watchCtx.y + 'px' }"
+    >
+      <div class="watch-ctx-title">{{ t('watch.mark.menu') }}</div>
+      <button
+        v-for="m in WATCH_MARKS"
+        :key="m.id"
+        type="button"
+        class="watch-ctx-item"
+        @click="pickMark(m.id)"
+      >
+        <span class="watch-ctx-dot" :style="{ background: m.color }"></span>
+        <span class="watch-ctx-label">{{ markLabel(m.id) }}</span>
+        <span class="watch-ctx-check" :class="{ on: ctxItem?.marks?.includes(m.id) }">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+            <path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+      </button>
+    </div>
   </section>
 </template>

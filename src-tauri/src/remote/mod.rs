@@ -1149,6 +1149,32 @@ pub fn remote_file_soft_delete(host_id: &str, path: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// 远程重命名（同目录改名）：源必须存在、目标不能已存在（不覆盖）。POSIX 走 `mv`，
+/// Windows 走 `Move-Item`，引号统一走既有 quote helper。
+pub fn remote_file_rename(host_id: &str, path: &str, new_path: &str) -> Result<(), String> {
+    let conn = connected_client(host_id)?;
+    if !remote_path_exists(&conn, path)? {
+        return Err("文件不存在".to_string());
+    }
+    if remote_path_exists(&conn, new_path)? {
+        return Err("目标已存在".to_string());
+    }
+    if is_win(&conn) {
+        conn.run_ok(&format!(
+            "Move-Item -LiteralPath {} -Destination {}",
+            powershell_quote(path),
+            powershell_quote(new_path)
+        ))?;
+    } else {
+        conn.run_ok(&format!(
+            "mv {} {}",
+            posix_quote(path),
+            posix_quote(new_path)
+        ))?;
+    }
+    Ok(())
+}
+
 /// 远程目录下的 JSONL 会话统计（count, last_mtime_ms）。书签目录用。
 pub fn remote_dir_stats(host_id: &str, path: &str) -> Result<(usize, u64), String> {
     let conn = connected_client(host_id)?;

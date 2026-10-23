@@ -142,6 +142,10 @@ export const fileWriteText = (path: string, content: string) =>
 export const fileDelete = (path: string) =>
   invoke<void>('file_delete', { path, host: activeHostId.value })
 
+/** 重命名文件 / 目录（仅同目录改名；本地 fs / 远程 SSH 按 activeHostId 自动分发）。 */
+export const fileRename = (path: string, newPath: string) =>
+  invoke<void>('file_rename', { path, newPath, host: activeHostId.value })
+
 /** 在 `projectPath` 下新建 git worktree（同名新分支），落到
  *  `<projectPath>/.claude/worktrees/<name>`。返回新 worktree 的绝对路径。 */
 export const createWorktree = (projectPath: string, name: string) =>
