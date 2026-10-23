@@ -21,6 +21,7 @@ mod background_media;
 mod bookmarks;
 mod claude_config;
 mod cli_env;
+mod codex_usage;
 mod desktop_pet_assets;
 mod diagnostics;
 mod git;
@@ -34,6 +35,7 @@ pub mod remote;
 mod runtime;
 pub mod stats;
 mod storage_gc;
+mod tools;
 pub mod trash;
 #[cfg(target_os = "macos")]
 mod tray;
@@ -52,9 +54,9 @@ use std::path::{Path, PathBuf};
 
 use crate::agent_command::AgentCommand;
 use crate::types::{
-    AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, FileTreeEntry, Msg, PiTreeNode, ProjectInfo,
-    RemoteDirEntry, SearchHit, SessionMsgPage, SessionPage, TextFileContent, TrashItem, TrayStats,
-    UsageSummary,
+    AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, FileTreeEntry, Msg, PiSessionPage, PiTreeNode,
+    ProjectInfo, RemoteDirEntry, SearchHit, SessionMsgPage, SessionPage, TextFileContent, TrashItem,
+    TrayStats, UsageSummary,
 };
 #[allow(unused_imports)]
 use tauri::{AppHandle, Emitter, Manager};
@@ -398,6 +400,25 @@ fn session_tree(
 }
 
 #[tauri::command(async)]
+fn read_pi_session_page(
+    path: String,
+    leaf_id: Option<String>,
+    before_entry_id: Option<String>,
+    limit: Option<usize>,
+    include_tree: bool,
+) -> Result<PiSessionPage, String> {
+    let mut page = agents::pi::read_session_page(
+        &path,
+        leaf_id.as_deref(),
+        before_entry_id.as_deref(),
+        limit,
+        include_tree,
+    )?;
+    image_cache::externalize(&mut page.messages);
+    Ok(page)
+}
+
+#[tauri::command(async)]
 fn session_export_json(
     agent: String,
     path: String,
@@ -631,15 +652,8 @@ fn claude_runtime_info() -> Result<ClaudeRuntimeInfo, String> {
 fn codex_runtime_info() -> CodexRuntimeInfo {
     let config_path = util::home().join(".codex").join("config.toml");
     let content = fs::read_to_string(&config_path).unwrap_or_default();
-    let uses_api_key = content.lines().any(|l| {
-        let l = l.trim();
-        l.starts_with("model_provider")
-            && l.contains('=')
-            && !l.starts_with('#')
-            && !l.starts_with('[')
-    });
     CodexRuntimeInfo {
-        uses_api_key,
+        uses_api_key: codex_usage::uses_custom_provider(&content),
         model: top_level_toml_string(&content, "model"),
         effort: top_level_toml_string(&content, "model_reasoning_effort"),
     }
@@ -1101,6 +1115,7 @@ fn pty_spawn(
         return Err("Project directory no longer exists".to_string());
     }
     let source = agents::source(&agent)?;
+    source.validate_resume(&session_id, &path)?;
     if agent == "pi" {
         agents::pi::validate_terminal_cwd(Path::new(&path), Path::new(&cwd))?;
     }
@@ -1193,6 +1208,15 @@ fn pty_spawn_shell(
         return Err("Project directory no longer exists".to_string());
     }
     pty::spawn_shell(app, cwd, cols, rows, color_scheme.as_deref())
+}
+
+/// 用户 home。
+///
+/// 「发现」面板那个内嵌终端要有个起步目录：`npx skills add` **在哪儿跑决定了它装到哪儿**，
+/// 而 home 是唯一一个不属于任何项目的中立位置。用户在终端里看得见 cwd，要换自己 `cd`。
+#[tauri::command]
+fn home_dir() -> String {
+    util::home().to_string_lossy().to_string()
 }
 
 #[tauri::command]
@@ -1519,6 +1543,7 @@ fn resume_session(
         return Err("Project directory no longer exists".to_string());
     }
     let source = agents::source(&agent)?;
+    source.validate_resume(&session_id, &path)?;
     if agent == "pi" {
         agents::pi::validate_terminal_cwd(Path::new(&path), Path::new(&cwd))?;
     }
@@ -2446,8 +2471,9 @@ fn nearest_existing(path: &Path) -> Option<PathBuf> {
 /// 在系统文件管理器中显示该文件。
 #[tauri::command]
 fn reveal_in_finder(path: String) -> Result<(), String> {
-    let path = nearest_existing(Path::new(&path))
-        .ok_or_else(|| format!("Path no longer exists: {path}"))?
+    let path = crate::util::normalize_windows_path(Path::new(&path));
+    let path = nearest_existing(&path)
+        .ok_or_else(|| format!("Path no longer exists: {}", path.display()))?
         .to_string_lossy()
         .into_owned();
     #[cfg(target_os = "macos")]
@@ -2685,6 +2711,7 @@ fn open_path_external(
             }
         }
     }
+    p = crate::util::normalize_windows_path(&p);
     if !p.exists() {
         return Err(format!("File not found: {}", p.to_string_lossy()));
     }
@@ -2800,6 +2827,11 @@ fn git_create_branch(
 #[tauri::command]
 fn git_has_repo(cwd: String) -> bool {
     git::git_has_repo(&cwd)
+}
+
+#[tauri::command(async)]
+fn git_worktrees(cwd: String) -> Result<Vec<crate::types::GitWorktree>, String> {
+    git::git_worktrees(&cwd)
 }
 
 #[tauri::command(async)]
@@ -2980,6 +3012,9 @@ fn open_with_editor(path: &str, line: Option<u32>, column: Option<u32>) -> Resul
 #[tauri::command]
 fn open_local_path(path: String) -> Result<(), String> {
     let (file_path, line, column) = parse_local_target(&path);
+    let file_path = crate::util::normalize_windows_path(Path::new(&file_path))
+        .to_string_lossy()
+        .into_owned();
     let target = PathBuf::from(&file_path);
 
     if !target.is_absolute() {
@@ -3059,6 +3094,21 @@ fn list_pricing() -> Vec<stats::pricing::PricingEntry> {
 async fn account_usage(force: Option<bool>) -> Result<usage_api::AccountUsage, String> {
     let force = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || usage_api::account_usage_blocking(force))
+        .await
+        .map_err(|e| format!("join: {e}"))?
+}
+
+/// Codex 账号额度（5 小时 / 周）—— 借 `codex app-server` 的 `account/rateLimits/read`
+/// 读一次官方订阅的额度窗口。返回 `null` = 额度窗口不适用（API key / 第三方 provider /
+/// 已退登），前端据此抹掉徽标；`Err` 才是「这次没取到」。
+/// async + spawn_blocking：内部要起一个短命 codex 子进程（~2s），不能阻塞 webview 主线程。
+/// `force=true`：绕过 20s 缓存强制拉新（一轮对话结束后用，拿刚变化的值）。
+#[tauri::command]
+async fn codex_account_usage(
+    force: Option<bool>,
+) -> Result<Option<codex_usage::CodexAccountUsage>, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || codex_usage::codex_account_usage_blocking(force))
         .await
         .map_err(|e| format!("join: {e}"))?
 }
@@ -3161,10 +3211,48 @@ pub fn run() {
             app_storage::trash_retention_notice,
             app_storage::ack_trash_retention,
             diagnostics::runtime_diagnostics,
+            tools::tool_surfaces,
+            tools::skills::tools_scan_skills,
+            tools::skills::tools_skill_detail,
+            tools::skills_write::tools_adopt_skills,
+            tools::skills_write::tools_toggle_skill,
+            tools::skills_write::tools_delete_skill,
+            tools::skills_write::tools_delete_body,
+            tools::hooks::tools_scan_hooks,
+            tools::hooks_write::tools_apply_hooks,
+            tools::hooks_write::tools_test_hook,
+            tools::mcp::tools_scan_mcp,
+            tools::mcp_write::tools_apply_mcp,
+            tools::registry::tools_registry_search,
+            tools::registry::tools_registry_trending,
+            tools::registry_git::tools_registry_preview,
+            tools::memo::tools_scan_memo,
+            tools::memo::tools_read_memo,
+            tools::memo::tools_write_memo,
+            tools::memo::tools_diff_memo,
+            tools::memo::tools_diff_memo_text,
+            tools::memo_merge::tools_merge_memo,
+            tools::bundle::tools_export_bundle,
+            tools::bundle::tools_read_bundle,
+            tools::skills_write::tools_repair_links,
+            tools::skills_write::tools_unlink_ref,
+            tools::skills_write::tools_resync_copy,
+            tools::skills_git::tools_check_skill_update,
+            tools::skills_git::tools_update_skill,
+            tools::files::tools_list_skill_files,
+            tools::files::tools_read_skill_file,
+            tools::files::tools_write_skill_file,
+            tools::project_files::project_list_files,
+            tools::project_files::project_read_file,
+            tools::project_files::project_write_file,
+            tools::project_files::project_create_file,
+            tools::project_files::project_delete_path,
+            tools::project_files::project_search_files,
             list_sessions,
             read_session,
             read_session_page,
             session_file_mtime,
+            read_pi_session_page,
             session_tree,
             session_export_json,
             remote::host_list,
@@ -3225,6 +3313,7 @@ pub fn run() {
             pty_spawn,
             pty_spawn_new,
             pty_spawn_shell,
+            home_dir,
             pty_write,
             pty_resize,
             pty_kill,
@@ -3257,6 +3346,7 @@ pub fn run() {
             git_delete_branch,
             git_create_branch,
             git_has_repo,
+            git_worktrees,
             git_log,
             git_status,
             git_diff_files,
@@ -3280,6 +3370,7 @@ pub fn run() {
             pricing_status,
             list_pricing,
             account_usage,
+            codex_account_usage,
             tray_quick_stats,
             set_tray_enabled_agents,
             check_cli_versions,
@@ -3297,6 +3388,7 @@ pub fn run() {
             // 会话图片的磁盘缓存目录。要 AppHandle 才能定位数据目录，所以在这里解析一次
             // 存起来；解析不到就整体停用，图片照旧内联。
             image_cache::init(app.handle());
+            tools::registry_git::init(app.handle());
             // 磁盘治理：附件目录、图片缓存、回收站保留期。后台线程，启动 + 每 24 小时。
             storage_gc::spawn_maintenance(app.handle().clone());
             if let Err(e) = turn::start_signal_watcher(app.handle().clone()) {

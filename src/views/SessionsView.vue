@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { resetSpotlight } from '../listScroll'
 import type { Agent, ProjectInfo, SessionMeta, UsageSummary } from '../types'
 import { displaySessionId, formatSize, formatTime, formatTokens, highlightSegments, shortName } from '../format'
 import { t } from '../i18n'
@@ -40,6 +41,8 @@ import {
   IconGitBranch,
   IconInfo,
   IconStar,
+  IconExternalLink,
+  IconScopeProject,
 } from '../components/icons'
 import WatchStatusBadge from '../components/WatchStatusBadge.vue'
 import { activeHostId } from '../hostState'
@@ -55,7 +58,7 @@ import NewMenu from '../components/NewMenu.vue'
 import GitBranchControl from '../components/GitBranchControl.vue'
 import { PaneActionsKey } from '../paneActions'
 import { chatSupported } from '../chatComposerOptions'
-import { agentSupports } from '../agentMeta'
+import { agentSupports, sessionCanManageFile, sessionHistoryOnly } from '../agentMeta'
 
 const pa = inject(PaneActionsKey)!
 
@@ -285,27 +288,46 @@ function fetchUsage(path: string) {
     })
 }
 
-const subtitleMap = ref<Map<string, { text: string; mtime: string }>>(new Map())
+const subtitleMap = ref<Map<string, { text: string; revision: string }>>(new Map())
 const subtitleInFlight = new Set<string>()
+
+function sessionRevision(session: SessionMeta): string {
+  return `${session.modified}:${session.size}`
+}
 
 function fetchSubtitle(path: string) {
   if (subtitleInFlight.has(path)) return
   const session = props.sessions.find((s) => s.path === path)
-  const mtime = String(session?.modified ?? '')
+  if (!session) return
+  const revision = sessionRevision(session)
   const cached = subtitleMap.value.get(path)
-  if (cached && cached.mtime === mtime) return
+  if (cached && cached.revision === revision) return
   subtitleInFlight.add(path)
   sessionLastPrompt(props.agent, path)
     .then((text) => {
-      if (text) {
-        const next = new Map(subtitleMap.value)
-        next.set(path, { text, mtime })
-        subtitleMap.value = next
-      }
+      const current = props.sessions.find((s) => s.path === path)
+      if (!current || sessionRevision(current) !== revision) return
+      const next = new Map(subtitleMap.value)
+      if (text) next.set(path, { text, revision })
+      else next.delete(path)
+      subtitleMap.value = next
     })
     .catch(() => {})
-    .finally(() => { subtitleInFlight.delete(path) })
+    .finally(() => {
+      subtitleInFlight.delete(path)
+      const current = props.sessions.find((s) => s.path === path)
+      if (current && sessionRevision(current) !== revision) fetchSubtitle(path)
+    })
 }
+
+// Reload previews for sessions whose JSONL file changed while the card stays
+// mounted. Initial and newly visible cards remain lazy-loaded by the observer.
+watch(
+  () => props.sessions.map((session) => `${session.path}\0${session.modified}:${session.size}`).join('\n'),
+  () => {
+    for (const path of subtitleMap.value.keys()) fetchSubtitle(path)
+  },
+)
 
 // Vue ref callback：每张卡片 mounted 时把 element 注册到 observer；unmount 时取消。
 function observeUsageCard(path: string, el: Element | null) {
@@ -455,16 +477,25 @@ function codexRankLabel(s: SessionMeta): string {
   return `首屏 ${position}/${firstPageSize} · rank ${rank}`
 }
 
+const selectedIncludesManagedHistory = computed(() => visibleSessions.value.some(
+  s => selectedSessions.value.has(s.path) && !sessionCanManageFile(props.agent, s.path),
+))
+
 function codexSpecialLabel(s: SessionMeta): string {
   if (props.agent !== 'codex') return ''
+  if (sessionHistoryOnly(props.agent, s.path)) return t('list.codex.historyOnly')
   if (s.codexArchived) return t('list.codex.archived')
   if (s.codexInternal) return t('list.codex.internal')
   return ''
 }
 
-// 批量模式下点整张卡片即勾选；否则按以往打开会话。
-function onCardClick(s: SessionMeta) {
+// 批量模式下点整张卡片即勾选；否则普通点击前台打开，⌘/Ctrl 点击后台打开。
+function onCardClick(s: SessionMeta, e: MouseEvent) {
   if (sessionSelectMode.value) toggleSessionSelected(s.path)
+  else if (e.metaKey || e.ctrlKey) {
+    e.preventDefault()
+    void pa.openChatInBackground(s)
+  }
   else emit('open', s)
 }
 
@@ -489,6 +520,11 @@ function sessionWatchStatus(s: SessionMeta) {
 
 function watchToggleDisabled(s: SessionMeta): boolean {
   return !sessionWatchActive(s) && watchedSessions.value.length >= MAX_WATCHED_SESSIONS
+}
+function onCardAuxClick(s: SessionMeta, e: MouseEvent) {
+  if (sessionSelectMode.value || e.button !== 1) return
+  e.preventDefault()
+  void pa.openChatInBackground(s)
 }
 
 onUnmounted(() => {
@@ -577,6 +613,11 @@ function onListMouseLeave() {
   scrollEl.value?.classList.remove('has-spot')
   hoverPath.value = null
 }
+
+// 列表换了一批，浮块就作废了 —— 它停在上一批某一行的偏移量上，而它是绝对定位、带
+// 真实高度，算进滚动容器的 scrollHeight：新列表短下来时 `scrollTop` 收不回去，剩下
+// 的几行留在视口**上方**，整个列表看上去是空的（Skills 面板上实测过这一幕）。
+watch(visibleSessions, () => resetSpotlight(scrollEl.value, spotlightEl.value))
 
 // ---- 新建会话下拉菜单 ----
 const newMenuOpen = ref(false)
@@ -741,8 +782,8 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
         </div>
         <button
           class="icon-btn danger"
-          :disabled="headSelectedCount === 0"
-          v-tooltip="t('list.tb.deleteSelected')"
+          :disabled="headSelectedCount === 0 || selectedIncludesManagedHistory"
+          v-tooltip="selectedIncludesManagedHistory ? t('list.codex.managedHistoryHint') : t('list.tb.deleteSelected')"
           @click="emit('batch-delete')"
         >
           <IconTrash />
@@ -776,6 +817,15 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
           @click="sessionSelectMode = true"
         >
           <IconSelect />
+        </button>
+        <button
+          v-if="project.exists"
+          class="icon-btn"
+          v-tooltip="t('projectEditor.open')"
+          :aria-label="t('projectEditor.open')"
+          @click="pa.openProjectEditor(project.displayPath)"
+        >
+          <IconScopeProject />
         </button>
         <div v-if="project.exists" ref="newMenuEl" class="new-menu-wrap">
           <button
@@ -887,7 +937,8 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
           'sess-sunk': sessStateOf(s) === 'sunk',
         }"
         :data-path="s.path"
-        @click="onCardClick(s)"
+        @click="onCardClick(s, $event)"
+        @auxclick="onCardAuxClick(s, $event)"
       >
       <span
         v-if="sessionSelectMode"
@@ -909,7 +960,7 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
             :status="sessionWatchStatus(s)"
           />
           <button
-            v-if="!sessionSelectMode"
+            v-if="!sessionSelectMode && sessionCanManageFile(agent, s.path)"
             class="title-rename-ic"
             v-tooltip="t('list.action.rename')"
             @click.stop="emit('rename', s)"
@@ -952,7 +1003,9 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
               <IconCopy />
             </button>
           </span>
-          <span v-if="codexSpecialLabel(s)" class="codex-special-tag">
+          <span v-if="codexSpecialLabel(s)" class="codex-special-tag"
+            :aria-label="sessionHistoryOnly(agent, s.path) ? t('list.codex.historyOnlyHint') : undefined"
+            v-tooltip="sessionHistoryOnly(agent, s.path) ? t('list.codex.historyOnlyHint') : codexSpecialLabel(s)">
             {{ codexSpecialLabel(s) }}
           </span>
           <span v-else-if="codexRankLabel(s)">{{ codexRankLabel(s) }}</span>
@@ -969,7 +1022,15 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
           <IconStar />
         </button>
         <button
-          v-if="chatSupported(agent) && project.exists"
+          class="icon-btn session-bg-btn"
+          :aria-label="t('list.action.openBackground')"
+          v-tooltip="t('list.action.openBackground')"
+          @click.stop="pa.openChatInBackground(s)"
+        >
+          <IconExternalLink />
+        </button>
+        <button
+          v-if="chatSupported(agent) && project.exists && !sessionHistoryOnly(agent, s.path)"
           class="icon-btn"
           v-tooltip="t('list.action.openChat')"
           @click.stop="s.codexArchived ? emit('archivedBlock', `codex unarchive ${s.id}`) : emit('chat', s)"
@@ -977,7 +1038,7 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
           <IconChat />
         </button>
         <button
-          v-if="project.exists"
+          v-if="project.exists && !sessionHistoryOnly(agent, s.path)"
           class="icon-btn"
           v-tooltip="s.cwd?.startsWith('ide://') ? t('list.action.resumeIde') : t('list.action.resume')"
           @click.stop="s.codexArchived ? emit('archivedBlock', `codex unarchive ${s.id}`) : emit('resume', s)"
@@ -985,7 +1046,7 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
           <IconPlay />
         </button>
         <button
-          v-if="agent !== 'opencode'"
+          v-if="agent !== 'opencode' && !sessionHistoryOnly(agent, s.path)"
           class="icon-btn"
           v-tooltip="t('list.action.reveal')"
           @click.stop="emit('reveal', s.path)"
@@ -1057,6 +1118,7 @@ onUnmounted(() => document.removeEventListener('click', onNewMenuDocClick))
           <IconPinDown />
         </button>
         <button
+          v-if="sessionCanManageFile(agent, s.path)"
           class="icon-btn danger"
           v-tooltip="t('list.action.trash')"
           @click.stop="emit('delete', s)"

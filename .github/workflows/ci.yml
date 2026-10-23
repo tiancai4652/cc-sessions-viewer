@@ -22,7 +22,10 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # jsdom 30 requires ^22.22.2 || ^24.15.0 || >=26.0.0 — Node 20 is out of
+          # range entirely, so the vitest suite cannot run on it. Plain `22` resolves
+          # to the latest 22.x, which is above that floor. release.yml already uses 22.
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -32,6 +35,24 @@ jobs:
 
       - name: Unit tests
         run: npm run test:run
+
+  docs:
+    name: docs (commands + utilities + SEO + links)
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release:') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install documentation command tools
+        run: sudo apt-get update && sudo apt-get install -y jq sqlite3
+      - name: Test documented commands, browser utilities and audit guards
+        run: npm run docs:test && npm run docs:test:ui
+      - name: Build and check static SEO and links
+        run: npm run docs:build
 
   rust:
     name: rust (clippy + cargo test)

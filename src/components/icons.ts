@@ -45,9 +45,13 @@ import IconFoldRaw from '~icons/lucide/chevrons-down-up'
 import IconUnfoldRaw from '~icons/lucide/chevrons-up-down'
 import IconMinimizeRaw from '~icons/lucide/minus'
 import IconDownloadRaw from '~icons/lucide/download'
+import IconCompassRaw from '~icons/lucide/compass'
 import IconUploadRaw from '~icons/lucide/upload'
+import IconSaveRaw from '~icons/lucide/save'
 import IconMarkdownRaw from '~icons/lucide/file-text'
 import IconFileRaw from '~icons/lucide/file'
+import IconFilePlusRaw from '~icons/lucide/file-plus-2'
+import IconFolderPlusRaw from '~icons/lucide/folder-plus'
 import IconFileDiffRaw from '~icons/lucide/file-diff'
 import IconHtmlRaw from '~icons/lucide/file-code'
 import IconJsonRaw from '~icons/lucide/braces'
@@ -89,11 +93,14 @@ import IconGitBranchRaw from '~icons/lucide/git-branch'
 import IconClaudeRaw from '~icons/material-icon-theme/claude'
 import IconKeyboardRaw from '~icons/lucide/keyboard'
 import IconSlidersRaw from '~icons/lucide/sliders-horizontal'
+import IconLinkRaw from '~icons/lucide/link'
 import IconWebhookRaw from '~icons/lucide/webhook'
 import IconPaperclipRaw from '~icons/lucide/paperclip'
 import IconSlashSquareRaw from '~icons/lucide/square-slash'
 import IconSkillRaw from '~icons/lucide/box'
 import IconContextWindowRaw from '~icons/lucide/layout-grid'
+import IconScopeUserRaw from '~icons/lucide/user'
+import IconScopeProjectRaw from '~icons/lucide/folder-code'
 import IconExitPaneRaw from '~icons/lucide/log-out'
 import piLogo from '../assets/pi.svg'
 
@@ -119,6 +126,7 @@ export const IconEmptyBox = IconEmptyBoxRaw
 export const IconPointLeft = IconPointLeftRaw
 export const IconSidebar = IconSidebarRaw
 export const IconClose = IconCloseRaw
+export const IconSave = IconSaveRaw
 export const IconExitPane = IconExitPaneRaw
 export const IconSun = IconSunRaw
 export const IconMoon = IconMoonRaw
@@ -140,9 +148,13 @@ export const IconFold = IconFoldRaw
 export const IconUnfold = IconUnfoldRaw
 export const IconMinimize = IconMinimizeRaw
 export const IconDownload = IconDownloadRaw
+// 「发现」那个 tab：罗盘 = 去别处找东西，和本地那几个面板的「管理」区分开。
+export const IconCompass = IconCompassRaw
 export const IconUpload = IconUploadRaw
 export const IconMarkdown = IconMarkdownRaw
 export const IconFile = IconFileRaw
+export const IconFilePlus = IconFilePlusRaw
+export const IconFolderPlus = IconFolderPlusRaw
 export const IconFileDiff = IconFileDiffRaw
 export const IconHtml = IconHtmlRaw
 export const IconJson = IconJsonRaw
@@ -177,11 +189,19 @@ export const IconEye = IconEyeRaw
 export const IconGitBranch = IconGitBranchRaw
 export const IconKeyboard = IconKeyboardRaw
 export const IconSliders = IconSlidersRaw
+export const IconLink = IconLinkRaw
 export const IconWebhook = IconWebhookRaw
 export const IconPaperclip = IconPaperclipRaw
 export const IconSlashSquare = IconSlashSquareRaw
 export const IconSkill = IconSkillRaw
 export const IconContextWindow = IconContextWindowRaw
+/* Skills 的档次记号：`user` = 用户级（`~/` 下面，跟着人走），`folder-code` = 项目级
+   （跟着仓库走）。用户级不用 `house` —— 「家」和「文件夹」都是容器，12px 下两个记号
+   要盯着看才分得清是哪一档；人形和文件夹一眼就是两回事。
+   项目级不复用 `IconFolder` —— 那个已经是行里「在 Finder 里打开」的按钮，同一行两个
+   一模一样的文件夹指两件事。 */
+export const IconScopeUser = IconScopeUserRaw
+export const IconScopeProject = IconScopeProjectRaw
 // 「已 pin」状态的小圆点指示器；6×6 实心圆，自己拼比拉一整个集合便宜。
 import { defineComponent, h, type Component } from 'vue'
 

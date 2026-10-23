@@ -20,6 +20,143 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ---
 
+## [v0.6.1] — Unreleased
+
+### Bug Fixes
+
+- **Modern Codex history no longer disappears from the viewer** — discover compressed `.jsonl.zst` rollouts and paginated SQLite history alongside plain JSONL, respect `CODEX_HOME`, and merge duplicate session IDs. Compressed files are read in memory and databases are opened read-only; original history is not rewritten or unpacked into the user's session directory.
+- **Missing Codex rollouts are clearly marked as history-only** — database display history remains available for viewing and export, but cannot reconstruct the original context required by Codex. Disable resume and file-management actions for these records, and reject embedded-terminal, external-terminal, and GUI resume before starting a process. Compressed sessions with their original rollout retain native resume support.
+- **Antigravity full-history discovery** — find sessions that have only `transcript_full.jsonl`, prefer the more complete transcript, and do not let an empty CLI directory hide an IDE copy. Keep previews, search, cache invalidation, and file watching consistent, and avoid appending a rename twice when opening the full transcript directly.
+- **IME confirmation no longer submits unfinished chat input** — guard composition state and WebKit's confirming Enter before sending or handling command/file popups. Apply the same protection to the main composer, Claude `/btw`, and Codex `/side` inputs ([#92](https://github.com/jerrywu001/cc-sessions-viewer/issues/92)).
+- **Long chat drafts keep the cursor and text aligned** — follow new lines while typing at the end without overriding manual scrolling or edits in the middle. Avoid collapsing the active textarea during fallback height measurement, and align highlighted text with the scrollbar width, final empty line, and zoomed layout ([#92](https://github.com/jerrywu001/cc-sessions-viewer/issues/92)).
+
+### Improvements
+
+- **Codex storage changes stay in sync** — refresh search, previews, cached metadata, and watched sessions when compressed rollouts or SQLite/WAL history change, including sessions opened before a storage migration.
+
+### Documentation
+
+- **Expanded multilingual guides** — document agent history formats, recorded context, search and export coverage, compatibility limits, and privacy boundaries, with synthetic examples and automated content/link checks.
+- **Claude Code usage tools on the documentation site** — add a local-browser JSONL token counter and API-equivalent cost calculator in English, Chinese, and Japanese. Explain duplicate usage snapshots, missing records, cache lifetimes, and why calculated API cost is not a subscription bill or remaining quota.
+
+### Tests
+
+- Added regression coverage for compressed and paginated Codex storage, deduplication, cache/watch revisions, missing-rollout resume guards, and history-only UI actions.
+- Added coverage for Antigravity full-only transcripts and consistent discovery, reading, and rename behavior.
+- Added 25 frontend regressions for IME confirmation, command/file popup handling, long-draft scrolling, mirror alignment, and fallback sizing, including both side-chat inputs.
+
+## [v0.6.0]
+
+### Features
+
+- **Built-in project file workspace** — browse, create, search, edit, and delete project files in a full-screen editor without closing the session layout underneath. Includes syntax highlighting, Markdown/MDX preview, and project-wide text search with case-sensitive, whole-word, regular-expression, include, and exclude options.
+- **Quick open project files** — use `Cmd/Ctrl+P` inside the editor to fuzzy-match filenames and paths, navigate results with the keyboard, and open the selected file. Closing the palette restores focus without intercepting the shortcut elsewhere in the app.
+
+### Improvements
+
+- **Worktree-specific Git review** — switch the editor's Source Control view between the main working tree and linked worktrees to review their uncommitted changes, commit history, and individual commit diffs. Persistent horizontal and vertical scrollbars keep long diffs navigable.
+- **Context-aware editor shortcuts** — `Cmd/Ctrl+Shift+E` opens the selected project's editor; `Cmd/Ctrl+Shift+F` targets project search while the editor is open and global search otherwise. Group editor shortcuts separately in Settings and add localized editor documentation.
+- **Project file safeguards** — restrict operations to the selected root, refuse symbolic-link traversal, confirm deletion, and check for external file changes before saving. Binary and oversized files are not editable.
+
+### Tests
+
+- Added coverage for project file operations, search highlighting, fuzzy file matching, editor shortcut scope and focus, worktree-specific Git requests, and persistent scrollbar dragging and keyboard navigation.
+
+## [v0.5.3]
+
+### Features
+
+- **New chat models** — added Claude Opus 5.5 and Sonnet 5.5, with Opus 5.5 as the default for new Claude chats. Updated the Codex list with GPT-6.1-Sol, GPT-6-Sol, and GPT-6-Luna, and added the supported maximum effort level for GPT-6-Luna.
+- **Compact reasoning display** — consecutive reasoning steps are grouped into one folded row across agents. A global setting and per-session controls show or hide reasoning independently from tool calls.
+- **Session navigator and background open** — search and switch between sessions from a compact list in the detail view, or open another session in a background tab without leaving the current view.
+
+### Improvements
+
+- **Large Pi sessions load incrementally** — opening a session reads the recent message page first and loads older pages as you scroll upward. Search, jump-to-prompt, global search, and export still load the full history when needed. Pi's visible session list also refreshes while the app is in the foreground.
+- **Pricing follows the live OpenCode catalog** — read Zen and Go model IDs and service prices from the upstream catalog instead of a fixed allowlist. Preserve explicitly free rates, and show unpublished cache prices as unavailable instead of inferring them.
+- **Codex custom-provider models appear in the picker** — third-party API setups can select and checkmark the actual model from global `config.toml`, preserving its request ID without inventing a GPT alias mapping.
+- **Chat toolbar is less crowded** — moved the infrequently used tool-call, thinking, and export actions into a More menu. Export formats open when hovering over Export.
+- **Session previews stay current** — refresh subtitles when a session file changes, and derive Pi previews from the latest user message.
+
+### Bug Fixes
+
+- **Codex sessions no longer jump to the top when opened** — sort and display update times from the latest user or assistant message instead of filesystem modification time, which can change when Codex merely opens a thread.
+- **Going Back no longer stops a running Chat** — Back returns to the session list while keeping the live Chat and its process in the background; reopening the same session restores that Chat. Explicitly closing the Chat still stops it.
+- **Codex third-party chats default to the configured model** — new and resumed chats use the current global `config.toml` model and effort instead of stale GUI defaults or a GPT-5.5 fallback. Explicit model choices still take precedence; already-running chats keep their settings.
+
+### Tests
+
+- Added or updated regression coverage for chat model defaults and effort levels, dynamic pricing and missing cache rates, and session activity timestamps.
+- Added coverage for Codex custom-model picker selection, config-driven defaults on new and resumed chats, explicit overrides, missing-config fallback, and official-account behavior.
+
+## [v0.5.2]
+
+### Bug Fixes
+
+- **Unicode whitespace before file paths could crash the app** — fixed path extraction for messages containing multibyte whitespace such as non-breaking spaces and em spaces. The viewer now advances by the matched character's UTF-8 length instead of assuming every whitespace character is one byte, preventing a Rust panic when processing copied or formatted paths.
+
+### Tests
+
+- Added regression coverage for absolute paths preceded by NBSP (`U+00A0`) and EM SPACE (`U+2003`).
+
+## [v0.5.1]
+
+### Features
+
+- **Documentation site** — a VitePress site at [sessions-viewer.js-bridge.com](https://sessions-viewer.js-bridge.com), 54 pages across English / 简体中文 / 日本語. Install guide, feature pages, the tool management guide, and a page per agent documenting where that CLI stores its sessions on disk and how to read a transcript by hand. The READMEs and the in-repo tool guide now link there instead of carrying the long-form text themselves. Built and deployed from the same repo (`npm run docs:build`), with a link-anchor checker wired into the build so a renamed heading fails the build rather than shipping a dead link.
+- **Trending leaderboard in Discover** — the discover panel used to sit empty until you typed something, because the skills.sh search API rejects queries shorter than two characters. It now opens on the 24-hour top 80, with the first entry selected so the detail pane has something in it. The refresh button in the header refetches for real: the list is cached for an hour, and the button bypasses that cache rather than quietly handing back the same rows.
+
+### Bug Fixes
+
+- **Skill risk scanner flagged ordinary imports as high risk** — `child_process` was matched as a bare substring, so every `import { execSync } from 'child_process'` counted as a finding, as did an assertion that the module is *absent*. The rule is now split in three: `dynamic-exec` (high) no longer mentions module names at all, a new `shell-exec` (high) matches the actual dangerous shape — a shell string built out of a variable — and a new `subprocess-spawn` (low) covers `spawn` / `execFile` / `fork`, which are the safe way to do the same thing. On the `archify` skill this moved the verdict from High / 101 findings / "not fully scanned" to Low / 5 findings / fully scanned, which matches the three passing audits skills.sh publishes for it.
+- **A skill with tests looked more dangerous than a skill without** — matches inside `test/`, `spec/`, `examples/`, `fixtures/`, `node_modules/` and `vendor/`, or in a `*.test.*` / `*.spec.*` file, are now downgraded two levels as ancillary context. On `archify`, 94 of the 100 files that produced a finding were test files.
+- **Files between 512 KB and 2 MB were never scanned** — the per-file cap is now 2 MB, so a large `SKILL.md` produces findings instead of a "not fully scanned" note.
+- **The Pi filter in Statistics showed a raw translation key** — `stats.scope.pi` was missing from all four dictionaries, and `t()` falls back to returning the key, so nothing about it looked broken until you read the chip.
+- **11 live keys were missing from the Traditional Chinese dictionary** — the chat tab context menu and two Git strings fell back to their keys. Ten dead keys that no longer exist anywhere were removed at the same time.
+- **The READMEs credited the wrong pricing source** — cost has been computed from models.dev for a while, but all three READMEs still said LiteLLM.
+- **CI could not run the test suite** — the workflow pinned Node 20, which jsdom 30 rejects outright (`^22.22.2 || ^24.15.0 || >=26.0.0`). Bumped to 22, matching `release.yml`.
+
+### Improvements
+
+- **Risk findings are grouped by rule and level** — one row per rule with an occurrence count, expandable. A skill that hits the same rule a hundred times used to push everything else off the screen, which is the opposite of what that panel is for.
+- **Risk scanning is ~280× faster** — the scanner ran on `regex_lite`, which has no SIMD, no literal prefilter and no lazy DFA (~1.2 MB/s measured). The full `regex` crate was already linked through `tauri-utils`, so switching cost no new dependencies and no build time: scanning `archify` went from 7085 ms to 25 ms, which is what made the 2 MB file cap affordable.
+- **Screenshots are two thirds smaller** — the 19 images in `docs/screenshots/` were recompressed (pixel-identical, 5.0 MB → 1.7 MB), so the README and the docs site load faster.
+- **Dependencies updated** — Vitest 5, jsdom 30, Vite 8.3, Vue 3.5.42, `@vue/test-utils` 2.5, `unplugin-icons` 24, bumpp 12, and the Tauri plugin set.
+
+### Tests
+
+- **Four-dictionary parity test** — asserts no dictionary is missing a key the others have, none holds a key the others lack, and no value is an empty string. `t()` returns the key on a miss, so a gap is otherwise silent; this test is what surfaced the 11 zh-TW gaps and the 10 dead keys above. It cannot catch a key missing from all four at once — that is how `stats.scope.pi` survived.
+- 53 new frontend tests and 28 new Rust tests, including six for the leaderboard scraper (the nastiest being a name containing a bracket, and a two-layer-escaped quote, neither of which the first parser survived) and a live `#[ignore]`d test against skills.sh so a future breakage there can be told apart from a breakage here in one command. The suite now runs 1736 frontend and 941 Rust tests.
+
+## [v0.5.0]
+
+### Features
+
+- **Tool management page** — a new full-page surface for the configuration your agents actually read, reachable from the sidebar footer or `⌘K`. Five master-detail panels share one shell: MCP servers, skills, skill discovery, hooks, and global instruction files. A "only show these agents" filter applies across all of them, and every write goes through a dry-run plan you confirm before anything touches disk.
+- **MCP panel** — reads MCP configuration from all seven agents across JSON and TOML, normalized into one list with scope (user / project / local) and origin (own / shared / read-for-compatibility). It surfaces the override chain that is otherwise invisible — Grok merges `~/.claude.json` by default, so a server you add in Claude quietly appears there too. A context budget bar shows per-server tool counts and approximate token cost so the cost of leaving a server on is visible. Add, edit, remove, enable/disable, and sync a server across agents; credential-looking values are masked by default.
+- **Skills panel** — claims an existing skills store rather than creating a fourth one. Detects broken links, two-hop links, cycles, and duplicate entries across every store and agent directory; adopts scattered real directories into the main store; deletes a skill by unlinking every reference first and only then removing the source, which is the step whose absence produces dead links. Also: per-body delete (drop the global copy, keep the project one), per-agent enable/disable, risk badges with context-aware downgrading, git-backed update for skills installed from GitHub, and sorting by newest / oldest / name with pinned entries unaffected.
+- **Discover skills** — search skills.sh, preview a skill before installing it (description, file list, risk findings, pulled via shallow clone + `ls-tree` + sparse-checkout), then install through a visible embedded terminal you can `Ctrl-C` at any point. The CLI stops at its own agent picker; the app does not answer it for you.
+- **Hooks panel** — groups hooks by command rather than by file, so one command wired to five agents across nine events reads as one row instead of twenty-one. Add, remove (whole row or a single landing spot), and test a hook in place with real stdout / stderr / exit code / duration. The turn-status hooks this app installs are protected from accidental removal.
+- **Global instructions panel** — resolves what each agent *actually* reads, including fallbacks (opencode and Grok fall back to `~/.claude/CLAUDE.md` when their own file is absent) and extra sources outside the conventional paths. Expands `@import` into a tree, flags broken imports, detects forked copies of the same fragment by content and offers a side-by-side diff, and merges duplicate files into a shared store.
+- **Tool bundle export / import** — share a configuration set without shipping secrets: values are never exported, and on import you pick which agents receive each entry.
+- **Built-in code editor** — edit a skill or an instruction file in-app with syntax highlighting and preview, with no new dependency added.
+- **About and support card in Settings** — version status and the GitHub star prompt merged into one card, plus a donation card with WeChat / Alipay QR codes and a GitHub Sponsors link.
+
+### Bug Fixes
+
+- **Embedded terminals no longer inherit the launching agent's identity** — a CLI started from the app could see environment markers such as `CLAUDECODE` and take them as "an agent is driving me", switching itself into non-interactive mode and skipping its own confirmation prompt. In one case that meant an install ran to completion without ever asking. Interactive shells now have all 18 agent-detection markers stripped; shells the app spawns to run an agent CLI are deliberately untouched, since there those markers are the agent's identity.
+- **Code editor gutter alignment** — each logical line is now its own element, so line numbers stay aligned with soft-wrapped rows and with the cursor at end of file.
+
+### Improvements
+
+- **Registry cache is accounted for and bounded** — the shallow clones the discover panel keeps for previews appear in the Storage panel and are pruned during background maintenance (30 repos / 200 MB). Clearing them only makes the next preview slower; installed skills are unaffected.
+- **macOS memory attribution** — webview RSS is attributed via responsible-pid detection in the diagnostics panel.
+- **Chat image thumbnail labels** are localized in all four languages.
+
+### Tests
+
+- 350 new Rust tests across the `tools::` modules (scanning, link handling, risk scoring, and every write path) and 421 new frontend tests across the tools logic modules. The suite now runs 1683 frontend and 913 Rust tests.
+
 ## [v0.3.27]
 
 ### Features

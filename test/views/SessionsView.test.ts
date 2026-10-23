@@ -46,7 +46,9 @@ import {
 import type { ProjectInfo, SearchHit, SessionMeta } from '../../src/types'
 import { PaneActionsKey, type PaneActions } from '../../src/paneActions'
 
-const stubPaneActions = {} as PaneActions
+const openBackgroundMock = vi.fn<PaneActions['openChatInBackground']>().mockResolvedValue(undefined)
+// This view's tests only exercise background opening, not the complete action bus.
+const stubPaneActions = { openChatInBackground: openBackgroundMock } satisfies Pick<PaneActions, 'openChatInBackground'>
 
 // 每个 case 后卸载它挂载的 wrapper。否则旧实例的 watch 仍订阅 sessionSearch，
 // 一旦设值，所有历史实例都会一起调 searchSessions，把 mockResolvedValueOnce
@@ -56,6 +58,7 @@ enableAutoUnmount(afterEach)
 beforeEach(() => {
   setLang('en')
   resetSessionsToolbar()
+  openBackgroundMock.mockClear()
   searchMock.mockReset()
   cancelMock.mockClear()
   cancelMock.mockResolvedValue(undefined)
@@ -100,6 +103,12 @@ const session = (over: Partial<SessionMeta> = {}): SessionMeta => ({
   modified: 0,
   size: 1024,
   messageCount: 3,
+  codexAppListRank: null,
+  codexAppListScanned: 0,
+  codexAppFirstPageSize: 0,
+  codexAppFirstPagePosition: 0,
+  codexInternal: false,
+  codexArchived: false,
   ...over,
 })
 
@@ -122,6 +131,42 @@ const factory = (sessions: SessionMeta[] = [session()], props: Partial<Props> = 
   })
 
 describe('SessionsView', () => {
+  it('marks database-only Codex records as history-only and keeps browse/export without resume or file actions', async () => {
+    const target = session({ path: 'codex://original-id' })
+    const wrapper = factory([target], { agent: 'codex' })
+    expect(wrapper.find('.codex-special-tag').text()).toBe('History only')
+    expect(wrapper.find('.codex-special-tag').attributes('aria-label')).toContain('cannot resume')
+    expect(wrapper.find('.title-rename-ic').exists()).toBe(false)
+    expect(wrapper.find('.session-actions .danger').exists()).toBe(false)
+    // Watch, background read, export, pin and sink remain; GUI chat, TUI and reveal do not.
+    expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(5)
+    await wrapper.find('.session-card').trigger('click')
+    expect(wrapper.emitted('open')?.[0]).toEqual([target])
+    expect(wrapper.emitted('resume')).toBeUndefined()
+    expect(wrapper.emitted('chat')).toBeUndefined()
+  })
+
+  it('keeps both resume modes for compressed Codex history but hides unsafe rename/delete', () => {
+    const wrapper = factory([session({ path: '/sessions/rollout-id.jsonl.zst' })], { agent: 'codex' })
+    expect(wrapper.find('.codex-special-tag').exists()).toBe(false)
+    expect(wrapper.find('.title-rename-ic').exists()).toBe(false)
+    expect(wrapper.find('.session-actions .danger').exists()).toBe(false)
+    // Watch, background read, GUI chat, TUI, reveal, export, pin and sink.
+    expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(8)
+  })
+
+  it('disables mixed batch deletion when a selected record is Codex-managed history', async () => {
+    const target = session({ path: 'codex://original-id' })
+    const wrapper = factory([target], { agent: 'codex' })
+    sessionSelectMode.value = true
+    selectedSessions.value = new Set([target.path])
+    await flushPromises()
+    const remove = wrapper.find('.list-head .danger')
+    expect(remove.attributes('disabled')).toBeDefined()
+    await remove.trigger('click')
+    expect(wrapper.emitted('batch-delete')).toBeUndefined()
+  })
+
   it('shows the project Git branch in the header action area', async () => {
     const wrapper = factory()
     await flushPromises()
@@ -134,6 +179,15 @@ describe('SessionsView', () => {
     const wrapper = factory()
     await wrapper.find('.session-card').trigger('click')
     expect(wrapper.emitted('open')).toHaveLength(1)
+  })
+
+  it('opens a session in the background without navigating the current pane', async () => {
+    const target = session()
+    const wrapper = factory([target])
+    await wrapper.find('.session-actions .session-bg-btn').trigger('click')
+    expect(openBackgroundMock).toHaveBeenCalledExactlyOnceWith(target)
+    expect(wrapper.emitted('open')).toBeUndefined()
+    expect(wrapper.emitted('chat')).toBeUndefined()
   })
 
   it('opens the export menu without navigating into the session', async () => {
@@ -439,22 +493,25 @@ describe('SessionsView', () => {
         },
       })
       expect(wrapper.find('.title-rename-ic').exists()).toBe(true)
-      // 关注 / 在文件管理器中显示 / 导出 / 置顶 / 沉底 / 删除
-      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(6)
+      // 关注 / 后台打开只读历史 / 在文件管理器中显示 / 导出 / 置顶 / 沉底 / 删除
+      expect(wrapper.find('.session-actions button[aria-label]').exists()).toBe(true)
+      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(7)
     })
 
     it('keeps every card action when the directory exists', () => {
       const wrapper = factory()
       expect(wrapper.find('.title-rename-ic').exists()).toBe(true)
-      // 关注 / chat(claude) / resume / reveal / export / pin / sink / delete
-      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(8)
+      // 关注 / background / chat(claude) / resume / reveal / export / pin / sink / delete
+      expect(wrapper.find('.session-actions button[aria-label]').exists()).toBe(true)
+      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(9)
     })
 
     it('keeps history actions but hides Open Chat for Grok Build sessions', () => {
       const wrapper = factory([session()], { agent: 'grok' })
       expect(wrapper.find('.title-rename-ic').exists()).toBe(true)
-      // 关注 / resume / reveal / export / pin / sink / delete；不含 GUI Open Chat。
-      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(7)
+      // 关注 / background / resume / reveal / export / pin / sink / delete；不含 GUI Open Chat。
+      expect(wrapper.find('.session-actions button[aria-label]').exists()).toBe(true)
+      expect(wrapper.findAll('.session-actions .icon-btn')).toHaveLength(8)
     })
   })
 

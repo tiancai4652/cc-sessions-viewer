@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, onMounted, onUnmounted, watch, watchEffect, nextTick, provide, defineAsyncComponent } from 'vue'
 import type { Agent, ProjectInfo, SessionMeta, TrashItem, Msg, UsageSummary } from './types'
-import { agentLabel, agentSupports } from './agentMeta'
+import { agentLabel, agentSupports, sessionCanManageFile, sessionHistoryOnly } from './agentMeta'
 import * as api from './api'
 import { shortName } from './format'
+import { getProjectSearchShortcutTarget, isProjectEditorShortcut } from './projectEditor'
 import { t } from './i18n'
 import { activeHostId, setActiveHost, refreshHosts, setHostForAgent, hostForAgent, hosts } from './hostState'
 import { convertFileSrc } from '@tauri-apps/api/core'
@@ -78,12 +79,17 @@ import ChatSidePanel from './components/ChatSidePanel.vue'
 import CodexSidePanel from './components/CodexSidePanel.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import HostManagerModal from './modals/HostManagerModal.vue'
-import { IconSearch } from './components/icons'
+import { IconArrowLeft, IconClose, IconSearch } from './components/icons'
+import ProjectFileEditor from './components/ProjectFileEditor.vue'
 import WindowsTitlebar, { type WindowMenuGroup } from './components/WindowsTitlebar.vue'
 import ChatTopbar from './components/topbar/ChatTopbar.vue'
 import TuiTopbar from './components/topbar/TuiTopbar.vue'
 import TrashTopbar from './components/topbar/TrashTopbar.vue'
 import SessionsTopbar from './components/topbar/SessionsTopbar.vue'
+import ToolsTopbar from './components/topbar/ToolsTopbar.vue'
+import ToolsNav from './components/ToolsNav.vue'
+import ToolsView from './views/ToolsView.vue'
+import { TAB_LABEL, clampToolsListWidth, effectiveToolsProject, resetToolsPanel, setToolsListWidth, toolsListWidth, toolsPickedProject, toolsTab } from './toolsPanel'
 import TrashView from './views/TrashView.vue'
 // 按需视图懒加载：StatsView 拖着重量级图表库 @antv/g2，PricingView / ExportHistoryView 也是
 // 二级页面 —— 都不进首屏主包，进对应页面时再拉各自的 chunk。
@@ -144,7 +150,7 @@ import {
   setViewTitle,
   removeViewEverywhere,
 } from './viewHistory'
-import { startChat, closeChat, reconnectChats, lastAssistantModel, migrateChatSessionsProjectKey, chatSessions, findChatBySourceSession, type ChatSession } from './chatSessions'
+import { startChat, closeChat, reconnectChats, lastAssistantModel, migrateChatSessionsProjectKey, chatSessions, findChatBySourceSession, waitForChatClose, type ChatSession } from './chatSessions'
 import type { ChatHistoryEntry } from './chatInputHistory'
 import { sideChat, openSideChat, closeSideChat, closeAllSideChats, activeBtwSessionIds } from './sideChat'
 import {
@@ -223,6 +229,16 @@ const showExportHistory = ref(false)
 const showPricing = ref(false)
 const showSettings = ref(false)
 const showHosts = ref(false)
+// 工具管理：和统计 / 回收站同一档的主区视图，但**不清 activeDir / view tab** ——
+// 它只是盖在上面，关掉就回到原来的会话，一格分屏都不动。
+const showTools = ref(false)
+const showProjectEditor = ref(false)
+const projectEditorCwd = ref('')
+const projectFileEditorRef = ref<InstanceType<typeof ProjectFileEditor> | null>(null)
+// 关掉就把壳状态归零 —— 下次打开用户期望的是干净的面板，而不是上次留下的过滤条件。
+watch(showTools, (open) => {
+  if (!open) resetToolsPanel()
+})
 const settingsTab = ref<'general' | 'theme' | 'advanced' | 'storage' | 'hooks' | 'pet' | 'cli' | 'shortcuts' | 'updates'>()
 const sidebarOpen = ref(true)
 const refreshing = ref(false)
@@ -295,6 +311,8 @@ function onSidebarResizePointerUp() {
 
 function onWindowResize() {
   sidebarWidth.value = clampSidebarWidth(sidebarWidth.value)
+  // 工具面板的列表栏上限里含一条「给详情留 420px」，窗口变窄时得重夹一次。
+  setToolsListWidth(clampToolsListWidth(toolsListWidth.value))
 }
 
 const codexSessionOptions = computed(() => ({
@@ -571,8 +589,11 @@ const focusedPaneViews = computed(() => paneViewsOf(focusedPane.value?.id))
 const chatViewRef = computed(() => focusedPaneViews.value?.chatView ?? null)
 const sidebarRef = ref<InstanceType<typeof Sidebar> | null>(null)
 const TUI_TITLE_SYNC_INTERVAL_MS = 4000
+const PI_SESSION_LIST_SYNC_INTERVAL_MS = 12000
 let tuiTitleSyncTimer = 0
 let syncingTuiTitles = false
+let lastPiSessionListSyncAt = 0
+let syncingPiSessionList = false
 
 watch(openSession, (val, old) => {
   // 切换 / 关闭会话时把聊天页顶栏（搜索 / 折叠 / 等）状态归零，
@@ -689,8 +710,20 @@ function focusPaneDir(dir: 'left' | 'right' | 'up' | 'down') {
 const activeProject = computed(() =>
   projects.value.find((p) => p.dirName === activeDir.value),
 )
+/**
+ * 工具管理作用在哪个项目。
+ *
+ * 不直接用 `activeProject`：那是侧边栏的选中态，`ref(null)` 起步且不落盘 —— 重开 app
+ * 之后没点过项目，工具页就一条项目级来源都扫不出来，而界面上不说明原因（用户报的
+ * 「安装版扫不出项目级」）。工具页自己记一份，顶栏的选择器改的就是它。
+ */
+const toolsCwd = computed(() =>
+  effectiveToolsProject(toolsPickedProject.value, activeProject.value?.displayPath),
+)
 const activeAgentLabel = computed(() => agentLabel(agent.value))
 const topbarContextTitle = computed(() => {
+  if (showProjectEditor.value) return shortName(projectEditorCwd.value)
+  if (showTools.value) return t('tools.title')
   if (showStats.value) return t('sidebar.stats')
   if (showTrash.value) return t('sidebar.trash')
   if (showExportHistory.value) return t('sidebar.history')
@@ -698,6 +731,9 @@ const topbarContextTitle = computed(() => {
   return activeProject.value ? shortName(activeProject.value.displayPath) : activeAgentLabel.value
 })
 const topbarContextMeta = computed(() => {
+  if (showProjectEditor.value) return t('projectEditor.open')
+  // 工具管理是跨 agent 的，用当前 agent 当副标题会误导 —— 这里给当前面板名。
+  if (showTools.value) return t(TAB_LABEL[toolsTab.value])
   if (showStats.value || showTrash.value || showExportHistory.value || showPricing.value) {
     return activeAgentLabel.value
   }
@@ -821,6 +857,17 @@ function ctxOpenProjectFiles() {
   closeCtxMenu()
   if (!p) return
   openFileTab(p.displayPath)
+}
+function openProjectEditor(cwd: string) {
+  projectEditorCwd.value = cwd
+  showTools.value = false
+  showProjectEditor.value = true
+}
+function ctxOpenProjectEditor() {
+  const p = ctxMenu.value?.project
+  closeCtxMenu()
+  if (!p || !p.exists) return
+  openProjectEditor(p.displayPath)
 }
 function ctxDeleteProject() {
   const p = ctxMenu.value?.project
@@ -1268,6 +1315,10 @@ function hasActiveKimiTerminal(sessionPath: string) {
 }
 
 function openRename(s: SessionMeta) {
+  if (!sessionCanManageFile(agent.value, s.path)) {
+    notify(t('list.codex.managedHistoryHint'), true)
+    return
+  }
   renameModal.value = {
     show: true,
     agent: agent.value,
@@ -1824,6 +1875,9 @@ async function onSelectProject(dir: string, hostId?: string | null) {
 }
 
 async function selectProject(dir: string, opts: { activateTerminal?: boolean } = {}) {
+  // 选项目 = 回会话去。工具管理这时可能盖在主区上（侧栏被它顶掉了，所以进来的只会是
+  // 快捷键 / 全局搜索这类路径），不收掉的话用户点完什么都看不见。
+  showTools.value = false
   const shouldActivateTerminal = opts.activateTerminal === true
   const rememberedTui = activeTuiByProject.get(viewKey(agent.value, dir))
   const sameProject = activeDir.value === dir && !showTrash.value && !showStats.value
@@ -2004,6 +2058,53 @@ async function syncTuiTitlesNow() {
   }
 }
 
+/**
+ * Pi can keep appending to a session from an external terminal for hours. Unlike
+ * an embedded TUI, that process has no tab lifecycle to trigger list refreshes,
+ * so keep the visible Pi project list in sync while this window is foregrounded.
+ */
+async function syncPiSessionListNow(force = false) {
+  if (
+    agent.value !== 'pi' ||
+    !activeDir.value ||
+    !appVisible() ||
+    showTrash.value ||
+    showStats.value ||
+    showExportHistory.value ||
+    showPricing.value ||
+    showSettings.value ||
+    showTools.value ||
+    activeViewTab.value ||
+    hasCurrentProjectTuiTabs() ||
+    loadingList.value ||
+    loadingMore.value ||
+    syncingPiSessionList
+  ) return
+  const now = Date.now()
+  if (!force && now - lastPiSessionListSyncAt < PI_SESSION_LIST_SYNC_INTERVAL_MS) return
+  lastPiSessionListSyncAt = now
+  syncingPiSessionList = true
+  const scope = sessionScope()
+  try {
+    const page = await api.listSessions(
+      'pi',
+      activeDir.value,
+      0,
+      Math.max(PAGE_SIZE, sessions.value.length),
+      sessionListOptions(),
+    )
+    if (sessionScope() !== scope) return
+    if (page.total !== sessionTotal.value) markProjectsDirty()
+    sessions.value = page.sessions
+    sessionTotal.value = page.total
+    syncTuiTabsFromCurrentSessions()
+  } catch {
+    // Background refreshes stay quiet; the list's manual refresh reports errors.
+  } finally {
+    syncingPiSessionList = false
+  }
+}
+
 async function refreshSessions() {
   if (!activeDir.value || loadingList.value) return
   loadingList.value = true
@@ -2057,11 +2158,24 @@ function openFileTab(root?: string) {
   })
 }
 
+/**
+ * 进全局视图（统计 / 回收站 / 历史 / 价格）前先把工具管理收掉。
+ *
+ * 返回 true 表示「刚从工具管理出来」—— 这时同名按钮的「再点一次收起」要让位：
+ * 用户眼前是工具面板，点统计的意思是「去统计」，不是「把看不见的统计收起来」。
+ */
+function leaveToolsForGlobalView(): boolean {
+  if (!showTools.value) return false
+  showTools.value = false
+  return true
+}
+
 // 打开统计概览：和回收站 / 会话视图互斥；再点一次同一按钮收起。
 // 数据加载自身在 StatsView 里完成，App 这一层只切顶层状态。
 function openStats() {
   setActiveTui(null)
-  if (showStats.value) {
+  const fromTools = leaveToolsForGlobalView()
+  if (showStats.value && !fromTools) {
     showStats.value = false
     sessionStatsTarget.value = null
     return
@@ -2113,6 +2227,7 @@ async function showTrashRetentionNotice() {
 
 async function loadTrash() {
   setActiveTui(null)
+  leaveToolsForGlobalView()
   showTrash.value = true
   showStats.value = false
   showExportHistory.value = false
@@ -2159,6 +2274,7 @@ async function openChat(s: SessionMeta, requestedPiLeaf?: string) {
         notify(t('toast.readFail', { e: String(e) }), true)
       })
     setActiveViewTab(existing.uiId)
+    await loadSessionTab(existing, existing.agent, s.path, requestedPiLeaf ?? existing.piLeafId).catch(() => {})
     return
   }
   const tab = createViewTab({
@@ -2176,7 +2292,10 @@ async function openChat(s: SessionMeta, requestedPiLeaf?: string) {
     try {
       // loadSessionTab 已经挂过 watcher 了；这里是幂等重入，只为兜住「加载期间用户
       // 又切走再切回」的时序。带上条数，后端不会再解析一遍。
-      await api.watchSession(openAgent, s.path, tab.hasOlderMsgs ? undefined : tab.msgs.length)
+      const knownCount = openAgent === 'pi'
+        ? tab.piMessageCount
+        : (tab.hasOlderMsgs ? undefined : tab.msgs.length)
+      await api.watchSession(openAgent, s.path, knownCount)
       const ageMs = Date.now() - (s.modified ?? 0)
       if (ageMs >= 0 && ageMs < LIVE_FRESH_MS) {
         tab.liveTailing = true
@@ -2197,6 +2316,51 @@ async function openChat(s: SessionMeta, requestedPiLeaf?: string) {
   }
 }
 
+/** Add a read-only session tab without activating it, leaving the current list/view in place. */
+async function openChatInBackground(s: SessionMeta): Promise<void> {
+  const openAgent = agent.value
+  const openProjectKey = activeDir.value ?? ''
+  const openPaneId = focusedPane.value?.id
+  const existing = findViewTab(t =>
+    (t.type === 'session' && t.session?.path === s.path) ||
+    (t.type === 'chat' && (t.sourceSession?.path === s.path || t.chatSession?.sessionId === s.id))
+  )
+  if (existing) return
+
+  let tab!: ViewTab
+  suppressActivation(() => {
+    tab = createViewTab({
+      type: 'session',
+      agent: openAgent,
+      projectKey: openProjectKey,
+      paneId: openPaneId,
+      title: s.title,
+      session: s,
+      loadingMsgs: true,
+    })
+  })
+  await nextTick()
+  try {
+    // Background tabs are fully loaded now; the active-session watcher will start
+    // if and when the user activates this tab.
+    await loadSessionTab(tab, openAgent, s.path, undefined, false)
+    if (findViewTab(candidate => candidate.uiId === tab.uiId) !== tab) return
+    const ageMs = Date.now() - (s.modified ?? 0)
+    if (ageMs >= 0 && ageMs < LIVE_FRESH_MS) {
+      tab.liveTailing = true
+      tab.liveFadeTimer = window.setTimeout(() => {
+        tab.liveTailing = false
+      }, LIVE_STALE_MS)
+    }
+    if (openProjectKey) recordView({ agent: openAgent, dir: openProjectKey, session: s, mode: 'read' })
+  } catch (error) {
+    if (findViewTab(candidate => candidate.uiId === tab.uiId) === tab) {
+      notify(t('toast.readFail', { e: String(error) }), true)
+      removeViewTab(tab.uiId)
+    }
+  }
+}
+
 /** Load a read-only tab without mutating Pi's append-only transcript. Pi gets
  *  its tree and the selected lineage together; all other agents use
  *  read_session_page（尾部优先分页，打开速度与文件大小解耦）。 */
@@ -2205,18 +2369,31 @@ async function loadSessionTab(
   sourceAgent: Agent,
   path: string,
   requestedLeaf?: string | null,
+  startWatcher = true,
 ) {
   if (sourceAgent === 'pi') {
     try {
-      const tree = await api.sessionTree(sourceAgent, path)
-      tab.piTree = tree
-      const leaf = requestedLeaf || tree[tree.length - 1]?.id || null
-      tab.piLeafId = leaf
-      setTabMsgs(tab, await api.readSession(sourceAgent, path, leaf ?? undefined))
-    } catch {
+      const page = await api.readPiSessionPage(path, {
+        leafId: requestedLeaf ?? undefined,
+        limit: 120,
+        includeTree: true,
+      })
+      if (page.tree) tab.piTree = page.tree
+      tab.piLeafId = page.selectedLeafId ?? page.tree?.[page.tree.length - 1]?.id ?? null
+      tab.piHasOlder = page.hasOlder
+      tab.piOlderCursor = page.olderCursor ?? null
+      tab.piLoadingOlder = false
+      tab.piMessageCount = page.messageCount
+      tab.piStats = { user: page.userCount, assistant: page.assistantCount }
+      setTabMsgs(tab, page.messages)
+    } catch (error) {
       tab.piTree = null
       tab.piLeafId = null
-      setTabMsgs(tab, await api.readSession(sourceAgent, path))
+      tab.piHasOlder = false
+      tab.piOlderCursor = null
+      tab.piMessageCount = 0
+      tab.piStats = null
+      throw error
     }
   } else {
     try {
@@ -2234,10 +2411,11 @@ async function loadSessionTab(
   // 刚读完盘，这里是唯一能确定「前端手上有多少条」的地方 —— 顺手把 live tail 挂上并
   // 把条数交给后端当基准，省掉后端为了建基准再整份解析一遍同一个文件（打开一个
   // 160 MB 的会话原本要解析两遍）。只给当前正在看的 tab 挂：后端同一时刻只追一个会话。
-  if (tab.uiId === activeViewTabId.value) {
-    // 分页窗口下 tab.msgs.length 不是全量条数：不传 knownCount，让后端整份解析建基准
-    // （一次后台成本，换取 append 切尾的正确性）。
-    api.watchSession(sourceAgent, path, tab.hasOlderMsgs ? undefined : tab.msgs.length).catch(() => {})
+  if (startWatcher && tab.uiId === activeViewTabId.value && !tab.trashAgent && !tab.importedAgent) {
+    // Pi 只装载最近一段，用 piMessageCount；分页窗口下 tab.msgs.length 不是全量条数：
+    // 不传 knownCount，让后端整份解析建基准（一次后台成本，换取 append 切尾的正确性）。
+    const knownCount = sourceAgent === 'pi' ? tab.piMessageCount : (tab.hasOlderMsgs ? undefined : tab.msgs.length)
+    api.watchSession(sourceAgent, path, knownCount).catch(() => {})
   }
 }
 
@@ -2318,9 +2496,20 @@ async function switchPiLeaf(leafId: string) {
   if (tab.piLeafId === leafId) return
   tab.loadingMsgs = true
   try {
-    setTabMsgs(tab, await api.readSession('pi', tab.session.path, leafId))
-    tab.piLeafId = leafId
+    const page = await api.readPiSessionPage(tab.session.path, {
+      leafId,
+      limit: 120,
+      includeTree: false,
+    })
+    setTabMsgs(tab, page.messages)
+    tab.piLeafId = page.selectedLeafId ?? leafId
+    tab.piHasOlder = page.hasOlder
+    tab.piOlderCursor = page.olderCursor ?? null
+    tab.piLoadingOlder = false
+    tab.piMessageCount = page.messageCount
+    tab.piStats = { user: page.userCount, assistant: page.assistantCount }
     persistViewTabs()
+    api.watchSession('pi', tab.session.path, page.messageCount).catch(() => {})
   } catch (e) {
     notify(`Pi branch read failed: ${String(e)}`, true)
   } finally {
@@ -2328,10 +2517,104 @@ async function switchPiLeaf(leafId: string) {
   }
 }
 
+const piPageLoads = new Map<number, Promise<void>>()
+const piFullLoads = new Map<number, Promise<void>>()
+
+function loadOlderPiPage(tabUiId: number, limit = 120): Promise<void> {
+  const pending = piPageLoads.get(tabUiId)
+  if (pending) return pending
+  const tab = viewTabs.value.find((item) => item.uiId === tabUiId)
+  if (!tab || tab.type !== 'session' || tab.agent !== 'pi' || !tab.session || !tab.piHasOlder || !tab.piOlderCursor) {
+    return Promise.resolve()
+  }
+
+  tab.piLoadingOlder = true
+  const task = (async () => {
+    const page = await api.readPiSessionPage(tab.session!.path, {
+      leafId: tab.piLeafId ?? undefined,
+      beforeEntryId: tab.piOlderCursor ?? undefined,
+      limit,
+      includeTree: false,
+    })
+    if (page.messages.length) setTabMsgs(tab, [...page.messages, ...tab.msgs])
+    tab.piHasOlder = page.hasOlder
+    tab.piOlderCursor = page.olderCursor ?? null
+    tab.piMessageCount = page.messageCount
+    tab.piStats = { user: page.userCount, assistant: page.assistantCount }
+  })().finally(() => {
+    tab.piLoadingOlder = false
+    piPageLoads.delete(tabUiId)
+  })
+  piPageLoads.set(tabUiId, task)
+  return task
+}
+
+function loadAllPiHistory(tabUiId: number): Promise<void> {
+  const pending = piFullLoads.get(tabUiId)
+  if (pending) return pending
+  const task = (async () => {
+    const tab = viewTabs.value.find((item) => item.uiId === tabUiId)
+    if (!tab || tab.type !== 'session' || tab.agent !== 'pi' || !tab.session) return
+    const inFlightPage = piPageLoads.get(tabUiId)
+    if (inFlightPage) await inFlightPage
+    if (!tab.piHasOlder || !tab.piOlderCursor) return
+
+    tab.piLoadingOlder = true
+    try {
+      const olderPages: Msg[][] = []
+      let hasOlder: boolean = tab.piHasOlder
+      let cursor: string | null = tab.piOlderCursor
+      let messageCount: number = tab.piMessageCount
+      let stats: { user: number; assistant: number } | null = tab.piStats
+      while (hasOlder && cursor) {
+        const previousCursor: string = cursor
+        const page = await api.readPiSessionPage(tab.session.path, {
+          leafId: tab.piLeafId ?? undefined,
+          beforeEntryId: previousCursor,
+          limit: 1_000,
+          includeTree: false,
+        })
+        if (page.messages.length) olderPages.push(page.messages)
+        hasOlder = page.hasOlder
+        cursor = page.olderCursor ?? null
+        messageCount = page.messageCount
+        stats = { user: page.userCount, assistant: page.assistantCount }
+        if (hasOlder && cursor === previousCursor) {
+          throw new Error('Pi history paging did not advance')
+        }
+      }
+      tab.piHasOlder = hasOlder
+      tab.piOlderCursor = cursor
+      tab.piMessageCount = messageCount
+      tab.piStats = stats
+      if (olderPages.length) {
+        setTabMsgs(tab, [...olderPages.reverse().flat(), ...tab.msgs])
+      }
+    } finally {
+      tab.piLoadingOlder = false
+    }
+  })().finally(() => piFullLoads.delete(tabUiId))
+  piFullLoads.set(tabUiId, task)
+  return task
+}
+
+function requestOlderPiPage(tabUiId: number) {
+  void loadOlderPiPage(tabUiId).catch((error) => {
+    notify(t('toast.readFail', { e: String(error) }), true)
+  })
+}
+
+function requestAllPiHistory(tabUiId: number) {
+  void loadAllPiHistory(tabUiId).catch((error) => {
+    notify(t('toast.readFail', { e: String(error) }), true)
+  })
+}
+
 // 导出历史视图入口（侧栏按钮）—— 和回收站 / 统计 / 价格互斥；再点一次同一按钮收起。
 function openExportHistory() {
   setActiveTui(null)
-  if (showExportHistory.value) {
+  const fromTools = leaveToolsForGlobalView()
+  if (showExportHistory.value && !fromTools) {
     showExportHistory.value = false
     return
   }
@@ -2349,7 +2632,8 @@ function openExportHistory() {
 // 价格视图入口（顶栏 More 菜单）—— 和回收站 / 统计 / 历史互斥；再点一次收起。
 function openPricing() {
   setActiveTui(null)
-  if (showPricing.value) {
+  const fromTools = leaveToolsForGlobalView()
+  if (showPricing.value && !fromTools) {
     showPricing.value = false
     return
   }
@@ -2433,7 +2717,7 @@ async function openHistorySession(rec: ExportRecord) {
   })
   setActiveViewTab(tab.uiId)
   try {
-    setTabMsgs(tab, await api.readSession(rec.agent, rec.path))
+    await loadSessionTab(tab, rec.agent, rec.path)
   } catch (e) {
     notify(t('toast.readFail', { e: String(e) }), true)
     removeViewTab(tab.uiId)
@@ -2641,7 +2925,7 @@ async function openTrashSession(item: TrashItem) {
     loadingMsgs: true,
   })
   try {
-    setTabMsgs(tab, await api.readSession(item.agent, item.trashPath))
+    await loadSessionTab(tab, item.agent, item.trashPath)
   } catch (e) {
     notify(t('toast.readFail', { e: String(e) }), true)
     removeViewTab(tab.uiId)
@@ -2691,6 +2975,10 @@ function restoreTarget(item: TrashItem): HTMLElement | null {
 function deleteSession(s: SessionMeta) {
   const fromChat = openSession.value?.path === s.path
   const deleteAgent = fromChat ? chatAgent.value : agent.value
+  if (!sessionCanManageFile(deleteAgent, s.path)) {
+    notify(t('list.codex.managedHistoryHint'), true)
+    return
+  }
   const deleteKey = s.id || s.path
   const afterDelete = async () => {
     closeTabBySessionPath(s.path)
@@ -2879,6 +3167,10 @@ function batchDeleteSessions() {
   const keys = new Set(selectedSessions.value)
   const items = sessions.value.filter((s) => keys.has(s.path))
   if (!items.length) return
+  if (items.some(s => !sessionCanManageFile(agent.value, s.path))) {
+    notify(t('list.codex.managedHistoryHint'), true)
+    return
+  }
   ask({
     title: t('dialog.batchDelete.title'),
     message: t('dialog.batchDelete.body', { n: items.length }),
@@ -3029,6 +3321,15 @@ function getHiddenKeys(sessionPath: string): string[] {
 
 async function exportSession(kind: ExportKind) {
   if (!openSession.value) return
+  const activeTab = activeViewTab.value
+  if (activeTab?.agent === 'pi' && activeTab.piHasOlder) {
+    try {
+      await loadAllPiHistory(activeTab.uiId)
+    } catch (error) {
+      notify(t('toast.readFail', { e: String(error) }), true)
+      return
+    }
+  }
   const s = openSession.value
   const a = chatAgent.value
   try {
@@ -3088,6 +3389,7 @@ function startTuiTitleSyncTimer() {
   window.clearInterval(tuiTitleSyncTimer)
   tuiTitleSyncTimer = window.setInterval(() => {
     syncTuiTitlesNow()
+    syncPiSessionListNow()
   }, TUI_TITLE_SYNC_INTERVAL_MS)
 }
 function onTuiViewTabClick(uiId: number) {
@@ -3357,6 +3659,13 @@ function closeLiveChat(tabUiId?: number) {
   void removeViewTab(id)
 }
 
+/** 返回会话列表但保留 live Chat tab 和后台进程；重新打开时回到同一轮实时状态。 */
+function backFromLiveChat() {
+  if (activeViewTab.value?.type !== 'chat') return
+  setActiveViewTab(null)
+  activeUiId.value = null
+}
+
 async function switchLiveChatToRead() {
   const tab = activeViewTab.value
   if (!tab || tab.type !== 'chat') return
@@ -3448,6 +3757,13 @@ function resumeChatFromSession(s: SessionMeta): Promise<void> {
 }
 
 async function resumeChatFromSessionOnce(s: SessionMeta, agent: Agent) {
+  if (sessionHistoryOnly(agent, s.path)) {
+    notify(t('list.codex.historyOnlyHint'), true)
+    return
+  }
+  // If a Chat tab was explicitly closed, wait until its async stop releases the writer
+  // before restarting the same source thread from the list.
+  await waitForChatClose(agent, s.id)
   // 已有同 sessionId 的 chat tab → 直接切过去
   const existingChat = findViewTab(t => t.type === 'chat' && t.chatSession?.sessionId === s.id)
   if (existingChat) {
@@ -3511,7 +3827,9 @@ async function resumeChatFromSessionOnce(s: SessionMeta, agent: Agent) {
     sessionId: s.id,
     title: s.title,
     created: s.created,
-    model: lastAssistantModel(preload),
+    // Codex startup resolves current custom-provider config before transcript
+    // history. A historical model is metadata, not an explicit user override.
+    model: agent === 'codex' ? undefined : lastAssistantModel(preload),
     preloadMsgs: preload,
     initialUsage,
     onReady(chatSession) {
@@ -3788,6 +4106,10 @@ async function deleteFromLiveChat() {
 
 /** Resume 一个会话 —— 根据设置决定走窗口内 TUI 还是外部终端。 */
 async function resumeHere(s: SessionMeta, allowNonDefault = false) {
+  if (sessionHistoryOnly(chatAgent.value, s.path)) {
+    notify(t('list.codex.historyOnlyHint'), true)
+    return
+  }
   if (s.cwd?.startsWith('ide://')) {
     notify(t('toast.resumeIdeSession'))
     return
@@ -3976,12 +4298,17 @@ function openRepo() {
   api.openUrl(REPO_URL).catch((e) => notify(`${e}`, true))
 }
 
+function openContextualSearch() {
+  if (showProjectEditor.value) projectFileEditorRef.value?.openSearch()
+  else openGlobalSearch()
+}
+
 function runEditCommand(command: 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll') {
   document.execCommand(command)
 }
 
 const menuHandlers: MenuHandlers = {
-  'open-global-search': () => openGlobalSearch(),
+  'open-global-search': openContextualSearch,
   'find-in-session': () => activeUiId.value !== null ? focusTuiSearchBox() : focusSearchBox(),
   'find-next': () => chatNavigate(1),
   'find-prev': () => chatNavigate(-1),
@@ -4093,7 +4420,7 @@ const windowMenus = computed<WindowMenuGroup[]>(() => [
       { type: 'item', id: 'find-next', label: t('menu.find.next'), shortcut: 'Ctrl+G' },
       { type: 'item', id: 'find-prev', label: t('menu.find.prev'), shortcut: 'Ctrl+Shift+G' },
       { type: 'separator' },
-      { type: 'item', id: 'open-global-search', label: t('menu.find.inAll'), shortcut: 'Ctrl+Shift+F' },
+      { type: 'item', id: 'open-global-search', label: showProjectEditor.value ? t('projectEditor.search') : t('menu.find.inAll'), shortcut: 'Ctrl+Shift+F' },
     ],
   },
   {
@@ -4165,6 +4492,7 @@ function onClearTabs() {
 const windowFocused = ref(document.hasFocus())
 async function onFocus() {
   windowFocused.value = true
+  void syncPiSessionListNow(true)
   const activeTuiTab = currentActiveTab()
   if (activeTuiTab) markTabViewed(activeTuiTab.uiId)
   clearPendingLiveNotification()
@@ -4477,7 +4805,16 @@ onMounted(() => {
     closeCtxMenu()
   })
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && ctxMenu.value) closeCtxMenu()
+    if (e.key !== 'Escape') return
+    if (ctxMenu.value) { closeCtxMenu(); return }
+    // 工具管理是主区视图不是弹窗，所以 Esc 的优先级排在所有弹层**后面**：设置 /
+    // 全局搜索 / 确认框开着时，这一下属于它们。与其在这儿列一串 show* 布尔（每加一个
+    // 弹窗就得回来补一次），不如直接问 DOM 现在有没有弹层挂着。
+    // 正在淡出的那个不算：Transition 的 *-leave-active 期间元素还挂在 DOM 上，
+    // 但它已经是「关掉了」的状态，不该再占着 Esc。
+    const blocked = [...document.querySelectorAll('.app-overlay, .gs-backdrop')]
+      .some((el) => !/leave-active/.test(el.className))
+    if (showTools.value && !blocked) showTools.value = false
   })
   window.addEventListener('blur', closeCtxMenu)
   document.addEventListener('wheel', closeCtxMenu, { passive: true })
@@ -4500,8 +4837,19 @@ onMounted(() => {
         if (dir) { e.preventDefault(); focusPaneDir(dir) }
         return
       }
-      if (!mod || otherMod || e.altKey) return
       if (e.repeat) return
+      if (isProjectEditorShortcut(e, _isMac)) {
+        e.preventDefault()
+        if (activeProject.value?.exists) openProjectEditor(activeProject.value.displayPath)
+        return
+      }
+      const searchTarget = getProjectSearchShortcutTarget(e, _isMac, showProjectEditor.value)
+      if (searchTarget) {
+        e.preventDefault()
+        openContextualSearch()
+        return
+      }
+      if (!mod || otherMod || e.altKey) return
 
       const key = e.key.toLowerCase()
       if (key === 'w' && !e.shiftKey) {
@@ -4516,8 +4864,6 @@ onMounted(() => {
         e.preventDefault(); newDefaultAction()
       } else if (key === 'r' && !e.shiftKey) {
         e.preventDefault(); renameActiveTab()
-      } else if (key === 'f' && e.shiftKey) {
-        e.preventDefault(); openGlobalSearch()
       } else if (key === 'f' && !e.shiftKey) {
         e.preventDefault()
         activeUiId.value !== null ? focusTuiSearchBox() : focusSearchBox()
@@ -4526,7 +4872,9 @@ onMounted(() => {
       } else if (key === 'g' && e.shiftKey) {
         e.preventDefault(); chatNavigate(-1)
       } else if (key === 'b' && e.shiftKey) {
-        e.preventDefault(); openGitChangesTab()
+        e.preventDefault()
+        if (showProjectEditor.value) projectFileEditorRef.value?.openSourceControl()
+        else openGitChangesTab()
       } else if (key === 'n' && !e.shiftKey) {
         e.preventDefault(); newDefaultAction()
       } else if (key === 'o' && !e.shiftKey) {
@@ -4548,6 +4896,8 @@ onMounted(() => {
         e.preventDefault(); settingsTab.value = undefined; showSettings.value = true
       } else if (key === 't' && e.shiftKey) {
         e.preventDefault(); loadTrash()
+      } else if (key === 'k' && !e.shiftKey) {
+        e.preventDefault(); showTools.value = !showTools.value
       } else if ((key === '/' || key === '?') && !e.shiftKey) {
         e.preventDefault()
         showSettings.value = true
@@ -4775,8 +5125,9 @@ async function openDesktopPetSession(target: DesktopPetSessionTarget) {
     existingView.loadingMsgs = true
     setActiveViewTab(existingView.uiId)
     try {
-      setTabMsgs(existingView, await api.readSession(target.agent, target.path))
-      await api.watchSession(target.agent, target.path, existingView.msgs.length).catch(() => {})
+      await loadSessionTab(existingView, target.agent, target.path, existingView.piLeafId)
+      const knownCount = target.agent === 'pi' ? existingView.piMessageCount : existingView.msgs.length
+      await api.watchSession(target.agent, target.path, knownCount).catch(() => {})
       opened = true
     } catch (error) {
       notify(t('toast.readFail', { e: String(error) }), true)
@@ -4794,8 +5145,9 @@ async function openDesktopPetSession(target: DesktopPetSessionTarget) {
     })
     await nextTick()
     try {
-      setTabMsgs(tab, await api.readSession(target.agent, target.path))
-      await api.watchSession(target.agent, target.path, tab.msgs.length).catch(() => {})
+      await loadSessionTab(tab, target.agent, target.path)
+      const knownCount = target.agent === 'pi' ? tab.piMessageCount : tab.msgs.length
+      await api.watchSession(target.agent, target.path, knownCount).catch(() => {})
       opened = true
       recordView({
         agent: target.agent,
@@ -4904,6 +5256,15 @@ async function onGlobalSearchOpen(hit: SearchHit) {
   }
   await openChat(hit.session, hit.piLeafId)
   if (hit.matchedField === 'text' && typeof hit.matchMsgIndex === 'number') {
+    const tab = activeViewTab.value
+    if (tab?.agent === 'pi' && tab.piHasOlder) {
+      try {
+        await loadAllPiHistory(tab.uiId)
+      } catch (error) {
+        notify(t('toast.readFail', { e: String(error) }), true)
+        return
+      }
+    }
     for (let i = 0; i < 10; i++) {
       await nextTick()
       if (chatViewRef.value) break
@@ -4932,6 +5293,7 @@ provide<PaneActions>(PaneActionsKey, {
   newGuiSession,
   newShellSession,
   hydrateSavedTab: (saved) => { void hydrateSavedTabOnce(saved) },
+  backFromLiveChat,
   closeLiveChat,
   openRenameLiveChat,
   forkLiveChat,
@@ -4943,6 +5305,7 @@ provide<PaneActions>(PaneActionsKey, {
   deleteFromLiveChat,
   closeActiveViewTab,
   openChat,
+  openChatInBackground,
   deleteSession,
   resumeHere,
   resumeChatFromSession,
@@ -4954,6 +5317,8 @@ provide<PaneActions>(PaneActionsKey, {
   switchPiLeaf,
   loadOlderMessages,
   toggleWatchSession,
+  loadOlderPiPage: requestOlderPiPage,
+  loadAllPiHistory: requestAllPiHistory,
   reveal,
   chatFromList,
   notifyArchivedBlock,
@@ -4965,6 +5330,7 @@ provide<PaneActions>(PaneActionsKey, {
   splitV: () => splitFocusedPane('col'),
   openGitChanges: openGitChangesTab,
   openFileTab,
+  openProjectEditor,
   loadMore,
   batchDeleteSessions,
   batchExportSessions,
@@ -5021,7 +5387,18 @@ provide<PaneActions>(PaneActionsKey, {
            本身仍是 macOS 拖动区域，组件内部的可交互元素由 CSS 单独标 no-drag。 -->
       <div class="topbar-drag">
         <div class="topbar-context">
-          <span class="topbar-agent-mark" aria-hidden="true">{{ activeAgentLabel.charAt(0) }}</span>
+          <!-- 工具管理占着整个主区，标题前面给一个返回按钮（和最右的 × 同一个动作）——
+               agent 首字母标记这时不显示：面板是跨 agent 的，挂个「C」只会误导。 -->
+          <button
+            v-if="showTools || showProjectEditor"
+            class="topbar-back-btn"
+            v-tooltip="showTools ? t('tools.back') : t('projectEditor.back')"
+            :aria-label="showTools ? t('tools.back') : t('projectEditor.back')"
+            @click="showTools ? (showTools = false) : projectFileEditorRef?.requestClose()"
+          >
+            <IconArrowLeft />
+          </button>
+          <span v-else class="topbar-agent-mark" aria-hidden="true">{{ activeAgentLabel.charAt(0) }}</span>
           <span class="topbar-context-text">
             <span class="topbar-context-title">{{ topbarContextTitle }}</span>
             <span v-if="topbarContextMeta" class="topbar-context-meta">
@@ -5029,10 +5406,27 @@ provide<PaneActions>(PaneActionsKey, {
             </span>
           </span>
         </div>
+        <!-- 工具管理盖在整个主区上，顶栏自然也归它：搜索 + 关闭。排第一，
+             否则底下那层视图的工具栏会从面板后面露出来。 -->
+        <ToolsTopbar
+          v-if="showTools"
+          :projects="projects"
+          :sidebar-cwd="activeProject?.displayPath"
+          @close="showTools = false"
+        />
+        <button
+          v-else-if="showProjectEditor"
+          class="topbar-back-btn project-editor-close"
+          v-tooltip="t('common.close')"
+          :aria-label="t('common.close')"
+          @click="projectFileEditorRef?.requestClose()"
+        >
+          <IconClose />
+        </button>
         <!-- StatsView 自带顶部控制条，这里就让出空间（保持拖动区域）。
              showStats 优先级要高于 openSession，否则进入会话统计模式时
              还会渲染 ChatTopbar 的「会话统计」按钮，造成视觉重复。 -->
-        <div v-if="showStats || (activeUiId === null && (activeViewTab?.type === 'git' || (liveChat && activeViewTab?.type === 'chat')))" />
+        <div v-else-if="showStats || (activeUiId === null && (activeViewTab?.type === 'git' || (liveChat && activeViewTab?.type === 'chat')))" />
         <TuiTopbar v-else-if="activeUiId !== null" />
         <ChatTopbar v-else-if="openSession && activeViewTab" />
         <TrashTopbar
@@ -5058,9 +5452,16 @@ provide<PaneActions>(PaneActionsKey, {
     </div>
 
     <div class="app-body">
-    <!-- 侧栏 -->
-    <Sidebar
+    <!-- 侧栏。工具管理开着时换成它的导航（四个入口 + agent 过滤器）——
+         Sidebar 只是 v-show 隐藏，滚动位置 / 折叠的 worktree 分组都还在。 -->
+    <ToolsNav
+      v-if="showTools"
       v-show="sidebarOpen"
+      @open-settings="(tab) => { settingsTab = tab; showSettings = true }"
+      @close="showTools = false"
+    />
+    <Sidebar
+      v-show="sidebarOpen && !showTools && !showProjectEditor"
       :agent="agent"
       :projects="projects"
       :active-dir="activeDir"
@@ -5072,6 +5473,7 @@ provide<PaneActions>(PaneActionsKey, {
       @select-project="onSelectProject"
       @context-menu="openCtxMenu"
       @open-settings="(tab) => { settingsTab = tab; showSettings = true }"
+      @open-tools="showTools = true"
       @refresh="refreshAll"
       @add-bookmark="addBookmark"
       @batch-delete="batchDeleteProjects"
@@ -5091,12 +5493,25 @@ provide<PaneActions>(PaneActionsKey, {
 
     <!-- 主区 -->
     <main class="main">
-      <!-- 全局全区视图（统计 / 回收站 / 导出历史 / 计费）—— 接管整个主区，
-            盖住分屏格子。它们是 app 级页面（由侧栏顶栏触发），不属于任何 pane。
-            退出后分屏布局原样恢复。 -->
+      <!-- 工具管理层。不走下面那套 v-if/v-else —— 它一卸载就把分屏格子里的终端 /
+           会话一起拆了。这里绝对定位盖上去，底下那层只是 visibility:hidden，
+           关掉面板立刻原样回来。 -->
+      <div v-if="showTools" class="tools-layer" :style="{ '--tools-list-w': `${toolsListWidth}px` }">
+        <!-- 回合信号的装卸入口一直在设置的 Hooks 那一页；Hooks 面板上只读，
+             要撤掉就把人送过去，不在两处各开一个开关。 -->
+        <ToolsView
+          :cwd="toolsCwd"
+          @notify="notify"
+          @open-settings="() => { settingsTab = 'hooks'; showSettings = true }"
+        />
+      </div>
+
+      <!-- 全局全区视图（统计 / 回收站 / 导出历史 / 计费）—— 接管整个主区，盖住分屏格子。
+           它们是 app 级页面（由侧栏顶栏触发），不属于任何 pane。退出后分屏布局原样恢复。 -->
       <div
         v-if="showStats || showTrash || showExportHistory || showPricing"
         class="view-layer global-view-layer"
+        :class="{ 'is-covered': showTools || showProjectEditor }"
       >
         <StatsView
           v-if="showStats"
@@ -5125,7 +5540,7 @@ provide<PaneActions>(PaneActionsKey, {
 
       <!-- 分屏格子：递归 PaneGrid 渲染整棵分屏树。每格 strip + 会话/列表/欢迎 + TUI 层由
            PaneContent 按各自 pane 解出。multi class 只在多格子时给聚焦格子加聚焦描边。 -->
-      <div v-else class="pane-grid" :class="{ multi: paneCount > 1 }">
+      <div v-else class="pane-grid" :class="{ multi: paneCount > 1, 'is-covered': showTools || showProjectEditor }">
         <PaneGrid
           :node="currentLayout.tree"
           :active-project="activeProject"
@@ -5141,6 +5556,15 @@ provide<PaneActions>(PaneActionsKey, {
         />
       </div>
     </main>
+    <div v-if="showProjectEditor" class="project-file-layer">
+      <ProjectFileEditor
+        ref="projectFileEditorRef"
+        :show="showProjectEditor"
+        :project-path="projectEditorCwd"
+        :project-name="shortName(projectEditorCwd)"
+        @close="showProjectEditor = false"
+      />
+    </div>
     </div>
 
     <!-- 确认弹窗 -->
@@ -5235,6 +5659,7 @@ provide<PaneActions>(PaneActionsKey, {
       @toggle-state="ctxToggleState"
       @open-folder="ctxOpenProjectFolder"
       @open-files="ctxOpenProjectFiles"
+      @open-editor="ctxOpenProjectEditor"
       @refresh="ctxRefresh"
       @delete="ctxDeleteProject"
       @remove-bookmark="ctxRemoveBookmark"
@@ -5261,13 +5686,13 @@ provide<PaneActions>(PaneActionsKey, {
     <ChatSidePanel
       v-if="sideChat && liveChat?.agent === 'claude'"
       :session="sideChat"
-      :hidden="!liveChat || activeUiId !== null"
+      :hidden="!liveChat || activeUiId !== null || showTools"
     />
     <!-- Codex `/side`：单独组件与 state，使用 ephemeral app-server fork。 -->
     <CodexSidePanel
       v-if="codexSideChat && liveChat?.agent === 'codex'"
       :session="codexSideChat"
-      :hidden="!liveChat || activeUiId !== null"
+      :hidden="!liveChat || activeUiId !== null || showTools"
     />
 
     <!-- toast -->

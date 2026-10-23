@@ -9,6 +9,7 @@ import {
   IconFolder,
   IconFile,
   IconGitBranch,
+  IconScopeProject,
 } from '../components/icons'
 
 type ProjState = 'pinned' | 'sunk'
@@ -27,6 +28,7 @@ const emit = defineEmits<{
   (e: 'refresh'): void
   (e: 'open-folder'): void
   (e: 'open-files'): void
+  (e: 'open-editor'): void
   (e: 'delete'): void
   (e: 'remove-bookmark'): void
   (e: 'create-worktree'): void
@@ -59,6 +61,10 @@ const isWorktree = () => !!props.project.worktreeName
         <button class="ctx-item" @click="emit('open-files')">
           <IconFile />
           {{ t('fileExplorer.open') }}
+        </button>
+        <button class="ctx-item" @click="emit('open-editor')">
+          <IconScopeProject />
+          {{ t('projectEditor.open') }}
         </button>
         <button class="ctx-item" @click="emit('refresh')">
           <IconRefresh />

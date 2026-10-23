@@ -67,9 +67,18 @@ import {
   stopUsagePolling,
 } from '../usage'
 import {
+  codexUsage,
+  codexUsageWindows,
+  codexWindowLabel,
+  codexNowMs,
+  startCodexUsagePolling,
+  stopCodexUsagePolling,
+} from '../codexUsage'
+import {
   codexPluginMentionRanges,
 } from '../codexPluginMentions'
 import { formatInlineFileMention, inlineFileMentions } from '../inlineFileMentions'
+import { isImeKey, resizeTextarea } from '../composerInput'
 import { nextInlineImageNumber } from '../inlineImages'
 import { rememberChatGuiPreference } from '../chatGuiPreferences'
 
@@ -84,6 +93,26 @@ const emit = defineEmits<{
 }>()
 const claudeHasCustomBaseUrl = ref(false)
 const claudeAliasTargets = ref<Record<string, string | undefined>>({})
+const codexConfiguredModel = ref<string | undefined>(undefined)
+// Runtime metadata is display-only: opening/reopening a composer must never
+// overwrite the model already selected for its session.
+let codexRuntimeRequest = 0
+watch(
+  [() => props.session.uiId, () => props.session.agent],
+  async () => {
+    const request = ++codexRuntimeRequest
+    codexConfiguredModel.value = undefined
+    if (props.session.agent !== 'codex') return
+    try {
+      const info = await api.codexRuntimeInfo()
+      if (request !== codexRuntimeRequest) return
+      codexConfiguredModel.value = info.usesApiKey ? info.model : undefined
+    } catch {
+      // Config unavailable: retain the regular model menu and current label.
+    }
+  },
+  { immediate: true },
+)
 // init 事件回来前对鉴权方式的预判（后端 runtime_info 判：钥匙串有订阅凭证 → 'none'）。
 // 进会话即拿，让官方订阅用户立刻看到 effort + 限额，而不是等首轮 init 才显形。
 const claudeRuntimeApiKeySource = ref<string | undefined>(undefined)
@@ -115,8 +144,13 @@ const dragOver = ref(false)
 let dropUnlisten: UnlistenFn | null = null
 
 // 进入 live chat 即订阅账号额度轮询，离开退订（引用计数，多个 composer 共享一个定时器）。
+// 两家的取数完全独立：Claude 打 OAuth 用量接口，Codex 借 codex app-server 读 —— 只订阅
+// 当前会话这一家，别让 Codex 会话顺手去打 Anthropic 的接口（那边对密集调用会 429）。
+const pollsClaudeUsage = props.session.agent === 'claude'
+const pollsCodexUsage = props.session.agent === 'codex'
 onMounted(() => {
-  startUsagePolling()
+  if (pollsClaudeUsage) startUsagePolling()
+  if (pollsCodexUsage) startCodexUsagePolling()
   window.addEventListener('keydown', onGlobalKeydown)
   void getCurrentWebview()
     .onDragDropEvent((e) => {
@@ -165,8 +199,10 @@ onMounted(() => {
   focusInput()
 })
 onBeforeUnmount(() => {
+  codexRuntimeRequest += 1
   saveDraft(props.session)
-  stopUsagePolling()
+  if (pollsClaudeUsage) stopUsagePolling()
+  if (pollsCodexUsage) stopCodexUsagePolling()
   window.removeEventListener('keydown', onGlobalKeydown)
   if (mentionTimer !== null) clearTimeout(mentionTimer)
   dropUnlisten?.()
@@ -181,6 +217,12 @@ const pendingInlinePlaceholders = new Set<string>()
 let nextInlineImageId = 1
 
 function syncInlineImageBindings() {
+  // 每敲一个键都会走这里。没有内嵌图片时下面每一步算出来的结果都和输入一模一样
+  // （全是普通附件 → filter 全留、inline 为空 → 顺序不变），却每次都产生新数组、
+  // 把 images 标脏，白搭一次组件重渲染。这种情况占打字的绝大多数，直接早退。
+  // 条件要带上 pendingInlinePlaceholders：占位符先进正文、图片还在读盘的那一小段
+  // 里 images 是空的，但占位符的回收不能跳过。
+  if (pendingInlinePlaceholders.size === 0 && !images.value.some((i) => i.inlinePlaceholder)) return
   for (const placeholder of pendingInlinePlaceholders) {
     if (!text.value.includes(placeholder)) pendingInlinePlaceholders.delete(placeholder)
   }
@@ -229,6 +271,7 @@ watch(() => props.session, (session, previousSession) => {
   resetInlineImageSequence(text.value)
   exitHistory()
   stash.value = null
+  composing.value = false
   nextTick(autosize)
   focusInput()
 })
@@ -318,6 +361,7 @@ const claudeAliasMode = computed(
 const modelMenuOptions = computed<ModelMenuOptions>(() => ({
   claudeAliasMode: claudeAliasMode.value,
   claudeAliasTargets: claudeAliasTargets.value,
+  codexConfiguredModel: codexConfiguredModel.value,
 }))
 const showModelPicker = computed(() => hasModelChoice(agent.value, modelMenuOptions.value))
 // 生效中的模型：用户没显式选过时（新会话 session.model=undefined）回落到运行时实际模型
@@ -454,6 +498,33 @@ const rateBadges = computed(() => {
   })
 })
 
+// Codex 的额度徽标自成一套：数据源是 codex app-server 的 account/rateLimits/read，窗口长度
+// 由服务端给（plus/pro 是 300 / 10080 分钟），可见性由后端把关 —— 非官方订阅登录（API key /
+// 第三方 provider）那条命令直接报错、快照保持为空，这里自然就没有徽标，与需求「第三方 apikey
+// 保持现状」一致。所以这里不需要再判一次 apiKeySource。
+const codexRateBadges = computed(() => {
+  if (props.session.agent !== 'codex') return []
+  const now = codexNowMs.value // 读响应式心跳 → 倒计时每跳重算。
+  return codexUsageWindows(codexUsage.value).map((w) => {
+    // 常见的两档对齐 Claude 的说法（5h / 周），别的套餐长度回落到按分钟算的紧凑标签。
+    const label =
+      w.minutes === 300
+        ? t('chat.composer.limit.fiveHour')
+        : w.minutes === 10080
+          ? t('chat.composer.limit.weekly')
+          : codexWindowLabel(w.minutes)
+    const remaining = formatRemaining(w.resetsAt, now)
+    const reset = rlResetText(w.resetsAt)
+    const head = label ? `${label} ${w.percent}%` : `${w.percent}%`
+    return {
+      key: w.key,
+      text: remaining ? `${head} · ${remaining}` : head,
+      level: usageLevel(w.percent),
+      tooltip: reset ? t('chat.composer.limit.resets', { time: reset }) : head,
+    }
+  })
+})
+
 // 点击输入框空白处（非按钮/缩略图）→ 聚焦文本框，像原生输入框一样。
 function onWrapClick(e: MouseEvent) {
   if ((e.target as HTMLElement).closest('button')) return
@@ -476,15 +547,14 @@ window.addEventListener('keydown', onPreviewKey)
 onBeforeUnmount(() => window.removeEventListener('keydown', onPreviewKey))
 
 // ---------- 自适应高度 ----------
-// 新版 WebView2 原生支持 textarea 按内容伸缩；支持时避免每次输入都走
-// `height = auto -> scrollHeight` 这条同步布局路径。旧运行时保留 JS fallback。
+// 支持 field-sizing 的运行时交给浏览器；旧 WebView 在独立测量框计算高度，
+// 不能反复把正在编辑的 textarea 压回 auto，否则长文本滚动和光标会跳动。
 const nativeFieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content') === true
 function autosize() {
   if (nativeFieldSizing) return
   const el = taEl.value
   if (!el) return
-  el.style.height = 'auto'
-  el.style.height = `${Math.min(el.scrollHeight, 220)}px`
+  resizeTextarea(el, 220)
 }
 
 // ---------- slash 指令浮层（§10.1 动态发现）----------
@@ -648,7 +718,8 @@ const highlightHtml = computed(() => {
     last = range.end
   }
   out += escapeHtml(text.value.slice(last))
-  return out + ghostHtml
+  // div 会吞掉末尾换行的空行；零宽占位让最后一行与 textarea 一致。
+  return out + ghostHtml + '\u200b'
 })
 function onCompositionStart() {
   composing.value = true
@@ -661,8 +732,30 @@ function onCompositionEnd() {
 }
 // 文本超 max-height 滚动时，镜像层跟随 textarea 一起滚，保持对齐。
 function syncHlScroll() {
-  if (hlEl.value && taEl.value) hlEl.value.scrollTop = taEl.value.scrollTop
+  const el = taEl.value
+  const mirror = hlEl.value
+  if (!el || !mirror) return
+  // 使用实际可用宽度：实体滚动条会吃掉空间，缩放时 offsetWidth 差值还会取整。
+  mirror.style.width = `${el.clientWidth}px`
+  mirror.style.right = 'auto'
+  mirror.scrollTop = el.scrollTop
 }
+// input/合成结束可能新建镜像或增加内容，必须在 Vue 更新 DOM 后再同步滚动。
+watch([text, highlightActive], syncHlScroll, { flush: 'post' })
+let inputResizeObserver: ResizeObserver | undefined
+onMounted(() => {
+  if (!taEl.value) return
+  if (typeof ResizeObserver !== 'undefined') {
+    inputResizeObserver = new ResizeObserver(() => {
+      autosize()
+      syncHlScroll()
+    })
+    inputResizeObserver.observe(taEl.value)
+  }
+  autosize()
+  syncHlScroll()
+})
+onBeforeUnmount(() => inputResizeObserver?.disconnect())
 function onHlHover(e: MouseEvent) {
   const cmd = (e.target as HTMLElement).closest?.('.cc-cmd') as HTMLElement | null
   if (cmd?.dataset.cmdDesc != null) {
@@ -1025,6 +1118,7 @@ const CARET_MOVE_KEYS = new Set([
   'Home', 'End', 'PageUp', 'PageDown',
 ])
 function onCaretMove(e?: KeyboardEvent | MouseEvent) {
+  if (composing.value || (e?.type === 'keyup' && isImeKey(e as KeyboardEvent, false))) return
   // 普通文字输入后还会收到 keyup；input 已经处理过，不再重复测量 @ 坐标和过滤 / 列表。
   if (e?.type === 'keyup' && !CARET_MOVE_KEYS.has((e as KeyboardEvent).key)) return
   // 浏览历史回填态下不自动弹 `/` / `@` 浮层：回填进来的 `/context`、`@file` 等会让浮层张开，
@@ -1049,6 +1143,16 @@ function runInputWork() {
   autosize()
   detectSlash()
   detectMention()
+  nextTick(() => {
+    const el = taEl.value
+    if (!el || composing.value) return
+    // 达到最大高度后继续在末尾输入，仍须看得到新的一行。不能无条件滚到底，
+    // 否则用户在长文中间编辑时会被强行拉走；普通滚动也不走这条路径。
+    if (el.selectionStart === el.selectionEnd && el.selectionEnd === el.value.length) {
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+    }
+    syncHlScroll()
+  })
 }
 
 function scheduleInputWork() {
@@ -1270,6 +1374,8 @@ function deleteInlineFileMentionAtCaret(key: 'Backspace' | 'Delete'): boolean {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  // 必须在浮层导航/确认和发送之前放行 IME；候选词的 Enter/方向键不属于编辑器。
+  if (isImeKey(e, composing.value)) return
   // WKWebView may expose a macOS screenshot as a native paste button instead
   // of a File in ClipboardEvent. Handle Command+V here so Chat gets the same
   // inline attachment behavior as drag/select, while plain text still pastes.
@@ -2116,6 +2222,13 @@ function queuedLabel(q: QueuedMessage): string {
         >{{ ctxPercent }}%</span>
         <span
           v-for="b in rateBadges"
+          :key="b.key"
+          class="cc-ratelimit"
+          :class="{ warn: b.level === 'warn', danger: b.level === 'danger' }"
+          v-tooltip="b.tooltip"
+        >{{ b.text }}</span>
+        <span
+          v-for="b in codexRateBadges"
           :key="b.key"
           class="cc-ratelimit"
           :class="{ warn: b.level === 'warn', danger: b.level === 'danger' }"

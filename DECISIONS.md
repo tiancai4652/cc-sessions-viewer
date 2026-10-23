@@ -13,6 +13,18 @@
 
 ## 决策记录
 
+### 2026-10-23 · 合并上游 v0.6.1（分支 merge/upstream-v0.6.1，未进 main）
+
+- 背景：上游 v0.3.27→v0.6.1（工具管理页 / 项目文件工作区 / Pi 增量与后台打开 / Codex 压缩历史 / Antigravity 等，约 72k 行），26 个文件冲突。用户问"要不要跟主版本合并"时本地迭代已落盘（main 已快进到 2dc795b 并推送），遂开新分支合并。
+- 冲突解决原则（沿用 2026-09-11）：**保留 fork 的远程 SSH 架构（host 参数 / remote 分发）+ 吸收上游新功能与修复**。要点：
+  - codex.rs：全量读取改走上游 `storage::open_rollout`（顺带支持 .zst），但保持 fork 通用解析器架构；整包读取改严格迭代（坏压缩包冒泡 Err，上游 corrupt_zstd 用例锁定），分页窗口 `parse_page_lines` 仍跳过坏行；`load_title_index()` 更名后分页入口用 `storage::codex_home()` 默认 root（与旧语义一致）
+  - lib.rs：`session_tree` 保留三参 host 版（覆盖上游两参版）；新增上游 `read_pi_session_page`（连带 invoke 注册）；types import 取并集；`mod tools` 加入
+  - App.vue：`loadSessionTab` 分支按 agent 分流（pi 走上游增量、其余走 fork 分页），watcher 基准 `knownCount` 取并集（pi 用 piMessageCount、分页窗口传 undefined）；PaneActions 提供函数取并集（openFileTab + openProjectEditor 等六个全留）
+  - ChatView/SessionsView：只读 props 与卡片按钮取并集（关注星标 + 后台打开共存，卡片按钮数 6/8/7→7/9/8，chat 按钮采纳上游 history-only 守卫）；PaneContent 采用上游导航布局 + 双方 props
+  - Sidebar：采用上游 SidebarFooter（设置/release/工具），主机按钮以前置项并入（footer 测试相应更新）
+  - README/CHANGELOG 取上游结构 + 保留 fork 特性段落；package-lock 对齐 0.6.1（与 package.json/tauri.conf/Cargo.toml 一致）
+- 结果：✅ `cargo clippy -D warnings` 0 错 + `cargo test` 1007 + `vitest` 1852（117 文件）+ `npm run build` 全绿。**未进 main、未推送**，等用户评审后再定。
+
 ### 2026-09-25 · 文件浏览器「新建/编辑」入口显眼化 + 右键菜单补齐（用户验收后追加）
 
 - 背景：用户提出「我想可以添加文件，并且可以编辑内容」。摸底：能力其实已存在（顶栏图标按钮新建、预览区铅笔图标编辑，`file_create`/`file_write_text` 本地+远程全通），但入口全是纯图标按钮、右键菜单里也没有——与用户 2026-09-10「纯图标按钮用户找不到」的纠正同根。用户在选项中确认：文件浏览器入口不显眼。

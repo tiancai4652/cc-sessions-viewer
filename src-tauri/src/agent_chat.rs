@@ -447,7 +447,7 @@ struct QuestionPayload {
 /// interactive shell 启动时，若被放入独立进程组，会卡在 `initialize` 的首个 JSON-RPC
 /// 请求而不返回任何 stdout；它必须继承父进程组。
 #[cfg(unix)]
-fn build_piped_command(
+pub(crate) fn build_piped_command(
     cwd: &str,
     command: &AgentCommand,
     use_reclaude: bool,
@@ -487,7 +487,7 @@ fn build_piped_command(
 }
 
 #[cfg(windows)]
-fn build_piped_command(
+pub(crate) fn build_piped_command(
     cwd: &str,
     command: &AgentCommand,
     use_reclaude: bool,
@@ -660,6 +660,9 @@ pub fn start(
     // reclaude 只适用于 Claude CLI；其他 agent（Codex 等）直接运行自己的 CLI。
     let use_reclaude = use_reclaude && agent == "claude" && host.is_none();
     let source = crate::remote::resolve_source(host.as_deref(), &agent)?;
+    if let Some(session_id) = session_id.as_deref() {
+        source.validate_resume(session_id, "")?;
+    }
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let session_lease = if !fork {
         session_id
@@ -2278,7 +2281,7 @@ fn flush_codex_pending_plan_items(
     }
 }
 
-fn codex_item_to_msg(item: &serde_json::Value) -> Option<crate::types::Msg> {
+pub(crate) fn codex_item_to_msg(item: &serde_json::Value) -> Option<crate::types::Msg> {
     match item
         .get("type")
         .and_then(serde_json::Value::as_str)

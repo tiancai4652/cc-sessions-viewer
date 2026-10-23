@@ -272,7 +272,7 @@ pub struct SessionMsgPage {
     pub cursor: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffLine {
     pub kind: String, // ctx | add | del
@@ -281,7 +281,7 @@ pub struct DiffLine {
     pub text: String,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffHunk {
     pub old_start: u32,
@@ -311,6 +311,20 @@ pub struct GitRepositoryState {
     pub branch: Option<String>,
     pub branches: Vec<String>,
     pub change_count: usize,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktree {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub is_main: bool,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub bare: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -461,6 +475,22 @@ pub struct PiTreeNode {
     pub timestamp: Option<String>,
     pub ordinal: usize,
     pub terminal: bool,
+}
+
+/// One bounded page of a Pi transcript, with branch metadata supplied only on
+/// the first page so a large session does not send its full history over IPC.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiSessionPage {
+    pub messages: Vec<Msg>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<Vec<PiTreeNode>>,
+    pub selected_leaf_id: Option<String>,
+    pub older_cursor: Option<String>,
+    pub has_older: bool,
+    pub message_count: usize,
+    pub user_count: usize,
+    pub assistant_count: usize,
 }
 
 /// 一个会话的 token 用量汇总。三个 agent 用的字段名各不相同，这里统一抽象：
