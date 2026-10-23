@@ -421,18 +421,6 @@ mod tests {
             .collect()
     }
 
-    /// 测试统一入口：绕开缓存直接打引擎（缓存行为在专属用例里单测）。
-    fn engine_page(
-        path: &str,
-        limit: usize,
-        cursor: Option<&str>,
-        parse: &mut dyn FnMut(&[&str]) -> Vec<Msg>,
-    ) -> SessionMsgPage {
-        let file_len = std::fs::metadata(path).unwrap().len();
-        let end = cursor.map_or(file_len, |c| parse_cursor(c, file_len));
-        read_page_backward(file_len, end, limit, &fetch_local(path), parse).unwrap()
-    }
-
     /// 生成本地测试文件：`{"n":0}\n{"n":1}\n…`（不含尾换行，模拟真实流式落盘）。
     fn write_simple_session(dir: &str, name: &str, n: usize) -> (String, Vec<String>) {
         let path = std::env::temp_dir()

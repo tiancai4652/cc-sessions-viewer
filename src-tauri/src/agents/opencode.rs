@@ -188,6 +188,8 @@ pub(crate) const LAST_USER_TEXT_SQL_BASE: &str = "SELECT p.data FROM part p \
      JOIN message m ON p.message_id = m.id";
 
 /// 从一组列值构造 SessionMeta —— 本地（rusqlite row）与远程（sqlite3 结果）共用。
+/// 参数多是列映射的直接展开（3 处调用，形状固定），不包 struct。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn session_meta_from_cols(
     id: String,
     slug: String,
@@ -903,10 +905,7 @@ pub(crate) fn page_from_desc_rows(
         rows_desc.truncate(limit);
     }
     let cursor = if has_older {
-        match rows_desc.last() {
-            Some((id, _, t)) => Some(format_msg_cursor(*t, id)),
-            None => None,
-        }
+        rows_desc.last().map(|(id, _, t)| format_msg_cursor(*t, id))
     } else {
         None
     };
@@ -924,8 +923,7 @@ fn load_parts_for_messages(
     if message_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = std::iter::repeat("?")
-        .take(message_ids.len())
+    let placeholders = std::iter::repeat_n("?", message_ids.len())
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(

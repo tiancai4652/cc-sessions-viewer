@@ -2916,7 +2916,7 @@ timeout = 2
         let signal = Path::new("/tmp/cc-sessions-viewer/turn-signals.jsonl");
         let source = opencode_watch_plugin_source(signal);
         // 信号路径被烧进常量（JSON 字符串字面量）。
-        assert!(source.contains("__SIGNAL_PATH__") == false);
+        assert!(!source.contains("__SIGNAL_PATH__"));
         // 信号路径是 JSON 字符串字面量（含引号），不会被外套一层引号。
         assert!(source.contains(r#"const SIGNAL_PATH = "/tmp/cc-sessions-viewer/turn-signals.jsonl";"#));
         // 确保没有双引号嵌套（模板引号修正：替换值自带引号，模板不再外套）。

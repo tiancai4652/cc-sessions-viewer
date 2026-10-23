@@ -1470,7 +1470,7 @@ fn scan_body_uncached(fp: &Path) -> ScanBody {
             if line.trim().is_empty() {
                 continue;
             }
-            let v: Value = match serde_json::from_str(&line) {
+        let v: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
@@ -1694,7 +1694,7 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let v: Value = match serde_json::from_str(&line) {
+        let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue,
         };

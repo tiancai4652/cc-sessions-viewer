@@ -1015,7 +1015,7 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
             // Grok can leave the final JSONL line incomplete while streaming.
             continue;
         };

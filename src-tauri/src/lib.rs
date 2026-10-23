@@ -103,10 +103,7 @@ fn list_projects(
                 project.bookmarked = true;
                 continue;
             }
-            let (count, last) = match remote::remote_dir_stats(host_id, &bp) {
-                Ok(v) => v,
-                Err(_) => (0, 0),
-            };
+            let (count, last) = remote::remote_dir_stats(host_id, &bp).unwrap_or_default();
             out.push(ProjectInfo {
                 dir_name: format!("bookmark:{}", bp),
                 display_path: bp,

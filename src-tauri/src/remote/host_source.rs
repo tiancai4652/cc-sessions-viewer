@@ -492,12 +492,9 @@ impl HostSource {
         };
         // sqlite3 -json 零行时无输出 → sqlite() 报错；「翻到头」与「库暂不可读」都按
         // 空页处理（后者下一次翻页自然重试），不给用户报错页。
-        let rows = match self.sqlite(&format!(
+        let rows = self.sqlite(&format!(
             "SELECT id, data, time_created FROM message {where_clause} ORDER BY time_created DESC, id DESC LIMIT {fetch}"
-        )) {
-            Ok(rows) => rows,
-            Err(_) => Vec::new(),
-        };
+        )).unwrap_or_default();
         let mut msgs: Vec<(String, Value, i64)> = Vec::new();
         for row in &rows {
             let mid = row_str(row, "id").unwrap_or("").to_string();
@@ -536,83 +533,6 @@ fn row_str<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
 }
 fn row_i64(row: &Value, key: &str) -> i64 {
     row.get(key).and_then(Value::as_i64).unwrap_or_else(|| row.get(key).and_then(Value::as_u64).unwrap_or(0) as i64)
-}
-
-#[cfg(test)]
-mod windows_integration_tests {
-    use super::*;
-
-    /// 真实连一台 Windows 目标做 list_projects / list_sessions 冒烟（`cargo test -- --ignored --nocapture`）。
-    /// 通过 `REMOTE_WIN_TARGET`（如 `administrator@100.103.95.80`）指定目标。
-    #[test]
-    #[ignore]
-    fn windows_full_connect_smoke() {
-        let Ok(target) = std::env::var("REMOTE_WIN_TARGET") else {
-            eprintln!("SKIP: set REMOTE_WIN_TARGET=user@host");
-            return;
-        };
-        let client = Arc::new(SshClient::connect(&target, None).expect("connect"));
-        eprintln!("dialect={:?}", client.dialect());
-        // 复刻 host_connect 的 agent 探测逻辑
-        let win = client.dialect() == Dialect::Windows;
-        let mut agents: Vec<String> = Vec::new();
-        for name in ["claude", "codex", "grok", "kimicode", "pi", "agy", "opencode"] {
-            if name == "opencode" {
-                let db = if win { "$env:LOCALAPPDATA\\opencode\\opencode.db" } else { "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db" };
-                let probe = if win { format!("if (Test-Path -LiteralPath \"{db}\") {{ 'ok' }}") } else { format!("test -f {db} && echo ok") };
-                if let Ok(out) = client.run(&probe) { if out.trim() == "ok" { agents.push(name.to_string()); } }
-                continue;
-            }
-            let root = agent_root(name, win);
-            if root.is_empty() { continue; }
-            let probe = if win {
-                format!("if (Test-Path -LiteralPath \"{root}\") {{ (Get-ChildItem -LiteralPath \"{root}\" -Directory | Select-Object -First 1).FullName }}")
-            } else {
-                format!("ls -d \"{root}\"/*/ 2>/dev/null | head -1")
-            };
-            if let Ok(out) = client.run(&probe) { if !out.trim().is_empty() { agents.push(name.to_string()); } }
-        }
-        eprintln!("probed agents = {agents:?}");
-        // 注册进 CONNECTIONS 并逐个 list_projects
-        {
-            let mut conns = crate::remote::connections().lock().expect("lock");
-            conns.insert("test-host".to_string(), Arc::clone(&client));
-        }
-        for a in &agents {
-            let src = crate::remote::host_source("test-host", a).expect("host_source");
-            match src.list_projects(false, false) {
-                Ok(p) => eprintln!("[{a}] list_projects OK: {} projects", p.len()),
-                Err(e) => eprintln!("[{a}] list_projects ERROR: {e}"),
-            }
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn windows_list_projects_smoke() {
-        let Ok(target) = std::env::var("REMOTE_WIN_TARGET") else {
-            eprintln!("SKIP: set REMOTE_WIN_TARGET=user@host");
-            return;
-        };
-        let client = Arc::new(SshClient::connect(&target, None).expect("connect"));
-        eprintln!("dialect={:?}", client.dialect());
-        for agent in ["claude", "codex", "grok", "opencode"] {
-            let src = HostSource::new(Arc::clone(&client), agent.to_string());
-            match src.list_projects(false, false) {
-                Ok(p) => {
-                    eprintln!("[{agent}] list_projects OK: {} projects", p.len());
-                    // 取第一个项目调 list_sessions
-                    if let Some(first) = p.first() {
-                        match src.list_sessions(&first.dir_name, 0, 5, false, false) {
-                            Ok(page) => eprintln!("  -> list_sessions({}) OK: {} total", first.dir_name, page.total),
-                            Err(e) => eprintln!("  -> list_sessions({}) ERROR: {e}", first.dir_name),
-                        }
-                    }
-                }
-                Err(e) => eprintln!("[{agent}] list_projects ERROR: {e}"),
-            }
-        }
-    }
 }
 
 // ─── SessionSource 实现 ─────────────────────────────────────────
@@ -1017,6 +937,83 @@ impl SessionSource for HostSource {
         } else {
             let remote_cmd = local_cmd.to_posix_shell();
             Some(AgentCommand::new("ssh").arg("-o").arg("BatchMode=yes").arg(self.client.target()).arg(format!("sh -lc {}", crate::remote::posix_quote(&remote_cmd))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod windows_integration_tests {
+    use super::*;
+
+    /// 真实连一台 Windows 目标做 list_projects / list_sessions 冒烟（`cargo test -- --ignored --nocapture`）。
+    /// 通过 `REMOTE_WIN_TARGET`（如 `administrator@100.103.95.80`）指定目标。
+    #[test]
+    #[ignore]
+    fn windows_full_connect_smoke() {
+        let Ok(target) = std::env::var("REMOTE_WIN_TARGET") else {
+            eprintln!("SKIP: set REMOTE_WIN_TARGET=user@host");
+            return;
+        };
+        let client = Arc::new(SshClient::connect(&target, None).expect("connect"));
+        eprintln!("dialect={:?}", client.dialect());
+        // 复刻 host_connect 的 agent 探测逻辑
+        let win = client.dialect() == Dialect::Windows;
+        let mut agents: Vec<String> = Vec::new();
+        for name in ["claude", "codex", "grok", "kimicode", "pi", "agy", "opencode"] {
+            if name == "opencode" {
+                let db = if win { "$env:LOCALAPPDATA\\opencode\\opencode.db" } else { "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db" };
+                let probe = if win { format!("if (Test-Path -LiteralPath \"{db}\") {{ 'ok' }}") } else { format!("test -f {db} && echo ok") };
+                if let Ok(out) = client.run(&probe) { if out.trim() == "ok" { agents.push(name.to_string()); } }
+                continue;
+            }
+            let root = agent_root(name, win);
+            if root.is_empty() { continue; }
+            let probe = if win {
+                format!("if (Test-Path -LiteralPath \"{root}\") {{ (Get-ChildItem -LiteralPath \"{root}\" -Directory | Select-Object -First 1).FullName }}")
+            } else {
+                format!("ls -d \"{root}\"/*/ 2>/dev/null | head -1")
+            };
+            if let Ok(out) = client.run(&probe) { if !out.trim().is_empty() { agents.push(name.to_string()); } }
+        }
+        eprintln!("probed agents = {agents:?}");
+        // 注册进 CONNECTIONS 并逐个 list_projects
+        {
+            let mut conns = crate::remote::connections().lock().expect("lock");
+            conns.insert("test-host".to_string(), Arc::clone(&client));
+        }
+        for a in &agents {
+            let src = crate::remote::host_source("test-host", a).expect("host_source");
+            match src.list_projects(false, false) {
+                Ok(p) => eprintln!("[{a}] list_projects OK: {} projects", p.len()),
+                Err(e) => eprintln!("[{a}] list_projects ERROR: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn windows_list_projects_smoke() {
+        let Ok(target) = std::env::var("REMOTE_WIN_TARGET") else {
+            eprintln!("SKIP: set REMOTE_WIN_TARGET=user@host");
+            return;
+        };
+        let client = Arc::new(SshClient::connect(&target, None).expect("connect"));
+        eprintln!("dialect={:?}", client.dialect());
+        for agent in ["claude", "codex", "grok", "opencode"] {
+            let src = HostSource::new(Arc::clone(&client), agent.to_string());
+            match src.list_projects(false, false) {
+                Ok(p) => {
+                    eprintln!("[{agent}] list_projects OK: {} projects", p.len());
+                    // 取第一个项目调 list_sessions
+                    if let Some(first) = p.first() {
+                        match src.list_sessions(&first.dir_name, 0, 5, false, false) {
+                            Ok(page) => eprintln!("  -> list_sessions({}) OK: {} total", first.dir_name, page.total),
+                            Err(e) => eprintln!("  -> list_sessions({}) ERROR: {e}", first.dir_name),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("[{agent}] list_projects ERROR: {e}"),
+            }
         }
     }
 }

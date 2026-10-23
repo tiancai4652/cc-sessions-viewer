@@ -81,7 +81,6 @@ pub fn resolve_rc_env(host_id: &str, client: &ssh::SshClient) {
     let base_map: HashMap<&str, &str> = base
         .lines()
         .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k, v))
         .collect();
     let mut exports = Vec::new();
     for line in full.lines() {
@@ -366,7 +365,6 @@ fn tailscale_scan_sync() -> Result<crate::types::TailscaleScanResult, String> {
         }
     }
     // 并行探测：每台在线设备各自 ssh 探测（线程池，互不阻塞）。
-    let local_username = local_username; // move into scope
     let n = raw_peers.len();
     let results: std::sync::Mutex<Vec<Option<(bool, String)>>> = std::sync::Mutex::new(vec![None; n]);
     std::thread::scope(|s| {
@@ -561,7 +559,7 @@ pub fn remote_search(
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let win = is_win(&conn);
+    let win = is_win(conn);
 
     // opencode：SQL 库，用 instr(lower(...)) 找命中会话（与本地 contains_text 一致）
     if agent == "opencode" {
@@ -721,7 +719,7 @@ pub fn remote_trash_exec(host_id: &str, method: &str, trash_file: &str, _extra: 
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let win = is_win(&conn);
+    let win = is_win(conn);
     let trash_dir = if win {
         "$env:USERPROFILE\\.claude\\.session-viewer-trash"
     } else {
@@ -791,7 +789,7 @@ pub fn remote_trash_list(host_id: &str) -> Result<Vec<crate::types::TrashItem>, 
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let win = is_win(&conn);
+    let win = is_win(conn);
     let trash_dir = if win {
         "$env:USERPROFILE\\.claude\\.session-viewer-trash"
     } else {
@@ -872,7 +870,7 @@ pub fn remote_check_dir(host_id: &str, path: &str) -> Result<bool, String> {
     let conn = conns
         .get(host_id)
         .ok_or_else(|| format!("主机 {host_id} 未连接"))?;
-    let out = if is_win(&conn) {
+    let out = if is_win(conn) {
         conn.run(&format!("if (Test-Path -LiteralPath {} -PathType Container) {{ 'ok' }}", powershell_quote(path)))?
     } else {
         conn.run(&format!("test -d {} && echo ok", posix_quote(path)))?
@@ -1025,7 +1023,7 @@ fn remote_path_exists(conn: &ssh::SshClient, path: &str) -> Result<bool, String>
 
 fn remote_parent_exists(conn: &ssh::SshClient, path: &str) -> Result<bool, String> {
     let normalized = path.replace('\\', "/");
-    let parent = normalized.rsplit('/').skip(1).next().unwrap_or("");
+    let parent = normalized.rsplit('/').nth(1).unwrap_or("");
     if parent.is_empty() {
         return Ok(false);
     }
