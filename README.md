@@ -49,7 +49,7 @@ Sessions Viewer turns local agent transcripts into a searchable workspace. Open 
 - **Split panes** — arrange side-by-side or stacked panes, drag tabs between panes, and keep each project's layout across restarts.
 - **cmux integration** — reuse workspaces by working directory, find running sessions, choose smart split directions, and name tabs after directories.
 - **Bookmarks** — pin frequently used folders to the sidebar for quick access.
-- **Rename and trash** — sync session renames back to the CLI and soft-delete sessions with restore support.
+- **Rename and trash** — sync session renames back to the CLI and soft-delete sessions or generic files/folders (local and remote SSH) with segmented "Sessions / Files" view and one-click restore support.
 
 ### Understand usage and share results
 

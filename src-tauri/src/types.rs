@@ -37,6 +37,15 @@ pub struct FileTreeEntry {
     pub mtime_ms: u64,
 }
 
+/// 关注列表批量查询最近活动时间的请求项。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMtimeItem {
+    pub agent: String,
+    pub path: String,
+    pub host: Option<String>,
+}
+
 /// 文本文件预览内容。`truncated` 表示超 `max_bytes` 被截断；`binary` 表示首 8KB 检出
 /// NUL 字节（不可作为文本预览，前端显示占位）。
 #[derive(Serialize, Clone)]

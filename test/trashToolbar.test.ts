@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   exitSelectMode,
   filterTrash,
+  isFileTrashItem,
   resetTrashToolbar,
   selectMode,
   selectedTrash,
+  setTrashKind,
   toggleTrashSelected,
+  trashKind,
   trashProject,
   trashProjects,
   trashSearch,
@@ -76,6 +79,26 @@ describe('filterTrash', () => {
     const input = [...items]
     filterTrash(input)
     expect(input.map((i) => i.trashFile)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('separates session items and generic file items by trashKind', () => {
+    const mixed = [
+      ...items,
+      item({
+        trashFile: '1700000000-notes.md',
+        agent: 'file' as TrashItem['agent'],
+        title: 'notes.md',
+        projectLabel: '/Users/demo/proj',
+        deletedAt: 500,
+      }),
+    ]
+    expect(isFileTrashItem(mixed[3])).toBe(true)
+    expect(filterTrash(mixed).map((i) => i.trashFile)).toEqual(['a', 'c', 'b'])
+
+    setTrashKind('files')
+    expect(trashKind.value).toBe('files')
+    expect(filterTrash(mixed).map((i) => i.trashFile)).toEqual(['1700000000-notes.md'])
+    expect(trashProjects(mixed)).toEqual(['/Users/demo/proj'])
   })
 })
 

@@ -13,6 +13,33 @@
 
 ## 决策记录
 
+### [002-arch-and-ux-loop] 2026-10-29 · 检查点评审批准（选择方案 A：先在分支本地验收）
+
+- 背景：工程到达 `[[CHECKPOINT]]`，用户回复 `a` 选择方案 A（先在当前 `merge/upstream-v0.6.1` 分支启动应用体验验收，满意后再合入 `main`）。
+- 结果：✅ 待确认区保持清空，保持当前分支状态与代码不动、不重打包，供用户本地验收。
+
+### [002-arch-and-ux-loop] 2026-10-29 · 完成 5 项架构瘦身与体验闭环落地 + 知识沉淀
+
+- 背景：按用户确认的 002 轮 PRD 与 L1 设计方案执行全部 5 项改造。
+- 落地结果：
+  1. **Fork 增量抽离**：新增 `src/useWatchOpen.ts`（含 `test/useWatchOpen.test.ts`）与 `src/styles/fork.css`，从 `src/App.vue` 和 `src/style.css` 剥离 fork 专属逻辑。
+  2. **后端 host 分发收敛**：`src-tauri/src/lib.rs` 统一走 `normalize_host` 收敛 19 处重复分支。
+  3. **远程关注 mtime 批量轮询**：新增 `batch_session_file_mtime` Tauri 命令与 `remote::remote_batch_session_mtime`（POSIX `stat` / Windows PowerShell + `opencode` `WHERE id IN (...)` 批量合并），前端 `sessionWatch.ts` 单次调用完成轮询。
+  4. **回收站「会话 / 文件」分段切换与还原闭环**：`trash.rs` 与 `remote/mod.rs` 支持 `agent: "file"` 的列表、还原、永久删除（远程软删补齐 base64 写入 `.meta`）；`TrashView.vue` 与 `trashToolbar.ts` 落地「会话 / 文件」带文字分段切换（四语 i18n 齐全）。
+  5. **测试稳固**：`vitest.config.ts` 设置 `testTimeout: 15000` / `hookTimeout: 15000`，全量 118 文件 / 1858 用例一次全绿。
+- 本任务沉淀 → 见 `docs/decisions-archive/arch-and-ux-loop.md`。
+
+### [002-arch-and-ux-loop] 2026-10-29 · 开启 v4 第二轮：架构瘦身与体验闭环（PRD 确认 + RedTeam 批判 + L1 设计拍板）
+
+- 背景：基于 `merge/upstream-v0.6.1` 代码诊断，用户拍板按「三角色驱动 v4」全量落地 5 项改进建议（1. 拆分巨石文件解耦 fork 逻辑；2. 后端 `resolve_source` 收敛 host 分发；3. 关注列表 mtime 按主机批量轮询；4. 回收站补齐通用文件展示与还原；5. 修复高负载偶发超时测试）。
+- RedTeam 批判与收敛：
+  1. `App.vue` 若激进大拆反而放大未来合并上游的三方冲突 → **只抽离 fork 专属逻辑（`useWatchOpen.ts`、`styles/fork.css`），不动上游主干函数位置**。
+  2. 远程批量查 mtime 需容忍单条路径缺失或混合 `opencode://` → **按 host 分组后单次 SSH 脚本逐条输出 `<idx>\t<mtime>`，失败回落 0，互不阻塞**。
+  3. 远程 `remote_file_soft_delete` 原先未写 `.meta` 导致无法还原 → **补写 `.meta`（含 `agent: "file"`, `originalPath`, `deletedAt`, `isDirectory`），与本地 `soft_delete_file` 格式对齐**。
+- L1 设计拍板（回收站通用文件 UI）：
+  - 候选：A. 回收站顶部加「会话 / 文件」带文字分段切换（推荐） B. 混排加标签 C. 下拉筛选
+  - 结果：✅ 用户确认 **方案 A（带文字分段切换）** + **同时支持本地与远程主机**。
+
 ### 2026-10-23 · 合并上游 v0.6.1（分支 merge/upstream-v0.6.1，未进 main）
 
 - 背景：上游 v0.3.27→v0.6.1（工具管理页 / 项目文件工作区 / Pi 增量与后台打开 / Codex 压缩历史 / Antigravity 等，约 72k 行），26 个文件冲突。用户问"要不要跟主版本合并"时本地迭代已落盘（main 已快进到 2dc795b 并推送），遂开新分支合并。

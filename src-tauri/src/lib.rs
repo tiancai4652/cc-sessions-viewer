@@ -55,8 +55,8 @@ use std::path::{Path, PathBuf};
 use crate::agent_command::AgentCommand;
 use crate::types::{
     AgentStats, ClaudeRuntimeInfo, CodexRuntimeInfo, FileTreeEntry, Msg, PiSessionPage, PiTreeNode,
-    ProjectInfo, RemoteDirEntry, SearchHit, SessionMsgPage, SessionPage, TextFileContent, TrashItem,
-    TrayStats, UsageSummary,
+    ProjectInfo, RemoteDirEntry, SearchHit, SessionMsgPage, SessionMtimeItem, SessionPage,
+    TextFileContent, TrashItem, TrayStats, UsageSummary,
 };
 #[allow(unused_imports)]
 use tauri::{AppHandle, Emitter, Manager};
@@ -82,6 +82,11 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 // `(async)`，让它们跑在 async runtime 的线程池上。
 // 反之，任何需要主线程的命令（窗口操作、菜单、托盘、AppKit 调用）必须保持同步。
 
+#[inline]
+fn normalize_host(host: Option<String>) -> Option<String> {
+    host.filter(|h| !h.is_empty())
+}
+
 #[tauri::command(async)]
 fn list_projects(
     agent: String,
@@ -89,14 +94,13 @@ fn list_projects(
     include_codex_archived: bool,
     host: Option<String>,
 ) -> Result<Vec<ProjectInfo>, String> {
-    let is_remote = host.as_deref().map(|h| !h.is_empty()).unwrap_or(false);
+    let host = normalize_host(host);
     let mut out = remote::resolve_source(host.as_deref(), &agent)?.list_projects(
         include_codex_internal,
         include_codex_archived,
     )?;
     // 远程主机：书签是服务器路径（host+agent 级），合并进项目列表。
-    if is_remote {
-        let host_id = host.as_deref().unwrap_or("");
+    if let Some(host_id) = host.as_deref() {
         for bp in bookmarks::remote_load(host_id, &agent) {
             if let Some(project) = out
                 .iter_mut()
@@ -365,6 +369,35 @@ fn session_file_mtime(agent: String, path: String, host: Option<String>) -> u64 
         .unwrap_or(0)
 }
 
+/// 批量查询关注列表会话最近活动时间（毫秒 epoch；0 = 未知/不可达）。
+/// 本地项直接走各自 `SessionSource::session_activity_mtime`；远程项按 `host` 分组后
+/// 单次 SSH 往返批量查询，避免 N 个远程关注项触发 N 次 SSH 进程开销。
+#[tauri::command(async)]
+fn batch_session_file_mtime(items: Vec<SessionMtimeItem>) -> Vec<u64> {
+    let mut results = vec![0u64; items.len()];
+    let mut by_host: std::collections::HashMap<String, Vec<(usize, &str, &str)>> =
+        std::collections::HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(host_id) = item.host.as_deref().filter(|h| !h.is_empty()) {
+            by_host
+                .entry(host_id.to_string())
+                .or_default()
+                .push((idx, item.agent.as_str(), item.path.as_str()));
+        } else if let Ok(src) = agents::source(&item.agent) {
+            results[idx] = src.session_activity_mtime(&item.path);
+        }
+    }
+    for (host_id, group) in by_host {
+        let host_res = remote::remote_batch_session_mtime(&host_id, &group);
+        for (idx, mtime) in host_res {
+            if idx < results.len() {
+                results[idx] = mtime;
+            }
+        }
+    }
+    results
+}
+
 /// 尾部优先分页读取：首次调用只解析文件尾部 ~`limit` 条消息；`cursor` 传上一页
 /// 返回值即可向文件头部方向翻页。打开速度与文件大小解耦（详见 agents/pagination.rs）。
 #[tauri::command(async)]
@@ -464,7 +497,7 @@ fn watch_session(
     known_count: Option<usize>,
     host: Option<String>,
 ) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return watch::watch_remote_session(app, host_id.clone(), agent, path, known_count);
     }
@@ -803,7 +836,7 @@ fn session_last_prompt(agent: String, path: String, host: Option<String>) -> Res
 /// cost / by_model / by_tool 等）。前端默认走流式接口，这里只作兜底。
 #[tauri::command(async)]
 fn agent_stats(agent: String, host: Option<String>) -> Result<AgentStats, String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(_host_id) = &host {
         return Err("远程主机暂不支持统计（请切回本机查看）".to_string());
     }
@@ -846,7 +879,7 @@ async fn search_sessions(
     scope: Option<String>,
     host: Option<String>,
 ) -> Result<Vec<SearchHit>, String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     // 远程主机：搜索在远端 helper 里同步执行（用远端 CPU 并行扫），返回命中即可；
     // 取消语义由前端 reqSeq 守卫兜底（一次只能有一个在途搜索）。
     if let Some(host_id) = host {
@@ -957,7 +990,7 @@ fn soft_delete_session(
     project_label: String,
     host: Option<String>,
 ) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_trash_exec(host_id, "soft_delete", &path, "");
     }
@@ -1025,7 +1058,7 @@ fn cleanup_worktree_project_dirs(worktree_path: String) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn list_trash(host: Option<String>) -> Result<Vec<TrashItem>, String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_trash_list(host_id);
     }
@@ -1034,7 +1067,7 @@ fn list_trash(host: Option<String>) -> Result<Vec<TrashItem>, String> {
 
 #[tauri::command]
 fn restore_session(trash_file: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         // 恢复：shell 版会读取远程 meta 文件获取原路径
         return remote::remote_trash_exec(host_id, "restore", &trash_file, "");
@@ -1044,7 +1077,7 @@ fn restore_session(trash_file: String, host: Option<String>) -> Result<(), Strin
 
 #[tauri::command]
 fn permanent_delete_trash(trash_file: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_trash_exec(host_id, "permanent_delete", &trash_file, "");
     }
@@ -1053,7 +1086,7 @@ fn permanent_delete_trash(trash_file: String, host: Option<String>) -> Result<()
 
 #[tauri::command]
 fn empty_trash(host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_trash_exec(host_id, "empty", "", "");
     }
@@ -1085,7 +1118,7 @@ fn pty_spawn(
     {
         return Err("Invalid session ID".to_string());
     }
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     // 远程：校验远端 cwd → 本地拼 resume CLI → 本地 PTY 起 ssh。
     if let Some(host_id) = &host {
         if !remote::remote_check_dir(host_id, &cwd)? {
@@ -1150,7 +1183,7 @@ fn pty_spawn_new(
     use_reclaude: Option<bool>,
     host: Option<String>,
 ) -> Result<u64, String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     // 远程：校验远端 cwd → 本地拼 new-session CLI → 本地 PTY 起 ssh。
     if let Some(host_id) = &host {
         if !remote::remote_check_dir(host_id, &cwd)? {
@@ -1525,7 +1558,7 @@ fn resume_session(
     {
         return Err("Invalid session ID".to_string());
     }
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     // 远程：校验远端 cwd → 本地拼 ssh 命令 → 本地终端里起 ssh。
     if let Some(host_id) = &host {
         if !remote::remote_check_dir(host_id, &cwd)? {
@@ -1563,7 +1596,7 @@ fn new_session(
     terminal_app: String,
     host: Option<String>,
 ) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         if !remote::remote_check_dir(host_id, &cwd)? {
             return Err("Project directory no longer exists".to_string());
@@ -1998,7 +2031,7 @@ fn detect_terminals() -> Vec<String> {
 
 #[tauri::command]
 fn add_bookmark(agent: String, path: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         if !remote::remote_check_dir(host_id, &path)? {
             return Err("Directory does not exist on remote".to_string());
@@ -2013,7 +2046,7 @@ fn add_bookmark(agent: String, path: String, host: Option<String>) -> Result<(),
 
 #[tauri::command]
 fn remove_bookmark(agent: String, path: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         bookmarks::remote_remove(host_id, &agent, &path)
     } else {
@@ -2091,7 +2124,7 @@ fn app_version() -> String {
 /// 新建空文件或目录。`is_dir=true` 建目录，否则建空文件。目标已存在 / 父目录缺失报错。
 #[tauri::command]
 fn file_create(path: String, is_dir: bool, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_file_create(host_id, &path, is_dir);
     }
@@ -2114,7 +2147,7 @@ fn file_create(path: String, is_dir: bool, host: Option<String>) -> Result<(), S
 /// 保存文本文件内容（覆盖写）。文件浏览器编辑保存用；父目录必须已存在。
 #[tauri::command]
 fn file_write_text(path: String, content: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_write_text_file(host_id, &path, &content);
     }
@@ -2134,7 +2167,7 @@ fn file_write_text(path: String, content: String, host: Option<String>) -> Resul
 /// 远端同名目录），绝不直接 rm。回收站内保留 `.meta`，可手动还原。
 #[tauri::command]
 fn file_delete(path: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     if let Some(host_id) = &host {
         return remote::remote_file_soft_delete(host_id, &path);
     }
@@ -2163,7 +2196,7 @@ fn validate_rename_paths(path: &str, new_path: &str) -> Result<(), String> {
 /// 重命名文件 / 目录（同目录改名）。本地 fs / 远程 SSH 按 host 分发。
 #[tauri::command]
 fn file_rename(path: String, new_path: String, host: Option<String>) -> Result<(), String> {
-    let host = host.filter(|h| !h.is_empty());
+    let host = normalize_host(host);
     file_rename_impl(&path, &new_path, host.as_deref())
 }
 
@@ -3252,6 +3285,7 @@ pub fn run() {
             read_session,
             read_session_page,
             session_file_mtime,
+            batch_session_file_mtime,
             read_pi_session_page,
             session_tree,
             session_export_json,

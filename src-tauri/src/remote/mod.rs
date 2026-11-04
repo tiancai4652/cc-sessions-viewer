@@ -748,10 +748,19 @@ pub fn remote_trash_exec(host_id: &str, method: &str, trash_file: &str, _extra: 
             };
             let meta: Value = serde_json::from_str(meta.trim()).map_err(|_| "远程 meta 缺失".to_string())?;
             let original = meta.get("originalPath").and_then(Value::as_str).ok_or("meta 缺 originalPath")?;
-            let data = format!("{trash_dir}/{base}.jsonl");
+            let agent = meta.get("agent").and_then(Value::as_str).unwrap_or("claude");
+            if remote_path_exists(conn, original)? {
+                return Err(format!("目标已存在: {original}"));
+            }
+            let data = if agent == "file" || base.ends_with(".jsonl") {
+                format!("{trash_dir}/{base}")
+            } else {
+                format!("{trash_dir}/{base}.jsonl")
+            };
             let d = if win { powershell_quote(&data) } else { posix_quote(&data) };
             let o = if win { powershell_quote(original) } else { posix_quote(original) };
-            let parent = if win { powershell_quote(original.rsplit('/').next().unwrap_or(".")) } else { posix_quote(original.rsplit('/').next().unwrap_or(".")) };
+            let parent_raw = original.rsplit_once(['/', '\\']).map(|(p, _)| p).filter(|p| !p.is_empty()).unwrap_or(".");
+            let parent = if win { powershell_quote(parent_raw) } else { posix_quote(parent_raw) };
             let meta_rm = if win { powershell_quote(&format!("{trash_dir}/{base}.meta")) } else { posix_quote(&format!("{trash_dir}/{base}.meta")) };
             if win {
                 conn.run_ok(&format!(
@@ -764,11 +773,28 @@ pub fn remote_trash_exec(host_id: &str, method: &str, trash_file: &str, _extra: 
             }
         }
         "permanent_delete" => {
-            let p = if win { powershell_quote(trash_file) } else { posix_quote(trash_file) };
-            if win {
-                conn.run_ok(&format!("Remove-Item -Force -LiteralPath {p}"))?;
+            let base = trash_file.trim_end_matches(".meta");
+            let data_raw = if trash_file.contains('/') || trash_file.contains('\\') {
+                trash_file.to_string()
             } else {
-                conn.run_ok(&format!("rm -f {p}"))?;
+                format!("{trash_dir}/{base}")
+            };
+            let data_jsonl = format!("{trash_dir}/{base}.jsonl");
+            let meta_raw = format!("{trash_dir}/{base}.meta");
+            if win {
+                conn.run_ok(&format!(
+                    "Remove-Item -Recurse -Force -LiteralPath {}, {}, {} -ErrorAction SilentlyContinue",
+                    powershell_quote(&data_raw),
+                    powershell_quote(&data_jsonl),
+                    powershell_quote(&meta_raw),
+                ))?;
+            } else {
+                conn.run_ok(&format!(
+                    "rm -rf {} {} {}",
+                    posix_quote(&data_raw),
+                    posix_quote(&data_jsonl),
+                    posix_quote(&meta_raw),
+                ))?;
             }
         }
         "empty" => {
@@ -824,19 +850,42 @@ pub fn remote_trash_list(host_id: &str) -> Result<Vec<crate::types::TrashItem>, 
             if let Ok(m) = serde_json::from_str::<Value>(val) {
                 let agent = m.get("agent").and_then(Value::as_str).unwrap_or("claude").to_string();
                 let original_path = m.get("originalPath").and_then(Value::as_str).unwrap_or("").to_string();
-                let project_label = m.get("projectLabel").and_then(Value::as_str).unwrap_or("").to_string();
+                let raw_project = m.get("projectLabel").and_then(Value::as_str).unwrap_or("");
+                let project_label = if agent == "file" && raw_project.is_empty() {
+                    original_path
+                        .rsplit_once(['/', '\\'])
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default()
+                } else {
+                    raw_project.to_string()
+                };
+                let deleted_at = m.get("deletedAt").and_then(Value::as_u64).unwrap_or(0);
                 let base = path.trim_end_matches(".meta");
-                let data_file = format!("{base}.jsonl");
-                let size = val.parse::<u64>().unwrap_or(0);
+                let data_file = if agent == "file" || base.ends_with(".jsonl") {
+                    base.to_string()
+                } else {
+                    format!("{base}.jsonl")
+                };
+                let size = m.get("size").and_then(Value::as_u64).unwrap_or(0);
                 let id = base.rsplit('/').next().unwrap_or("").to_string();
+                let title = if agent == "file" {
+                    original_path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| id.clone())
+                } else {
+                    m.get("title").and_then(Value::as_str).unwrap_or("").to_string()
+                };
                 items.push(crate::types::TrashItem {
                     trash_file: id,
                     agent,
                     project_label,
                     original_path,
                     trash_path: data_file,
-                    deleted_at: 0,
-                    title: String::new(),
+                    deleted_at,
+                    title,
                     size,
                 });
             }
@@ -1108,6 +1157,7 @@ pub fn remote_write_text_file(host_id: &str, path: &str, content: &str) -> Resul
 /// （Windows：`$env:USERPROFILE\.claude\.session-viewer-trash`）。时间戳前缀避免同名
 /// 不同源的文件互相覆盖。App 回收站列表只扫 `*.jsonl` / `*.meta`，普通文件不会混入。
 pub fn remote_file_soft_delete(host_id: &str, path: &str) -> Result<(), String> {
+    use base64::Engine;
     use crate::util::now_millis;
     let conn = connected_client(host_id)?;
     if !remote_path_exists(&conn, path)? {
@@ -1121,7 +1171,19 @@ pub fn remote_file_soft_delete(host_id: &str, path: &str) -> Result<(), String> 
     };
     let norm = path.replace('\\', "/");
     let base = norm.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("item");
+    let parent_label = norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
     let ts = now_millis();
+    let meta_json = serde_json::json!({
+        "agent": "file",
+        "originalPath": path,
+        "originalRootPath": path,
+        "entryRelativePath": "",
+        "storageKind": "file",
+        "projectLabel": parent_label,
+        "deletedAt": ts,
+    })
+    .to_string();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes());
     if win {
         // PowerShell 命令参数位置不支持隐式拼接，用括号包住表达式强制 expression mode：
         //   ("$env:USERPROFILE\.claude\.session-viewer-trash/1234567890-" + 'base')
@@ -1129,9 +1191,14 @@ pub fn remote_file_soft_delete(host_id: &str, path: &str) -> Result<(), String> 
             "(\"{trash_dir}/{ts}-\" + {})",
             powershell_quote(base)
         );
+        let meta_target = format!(
+            "(\"{trash_dir}/{ts}-\" + {})",
+            powershell_quote(&format!("{base}.meta"))
+        );
         conn.run_ok(&format!(
             "New-Item -ItemType Directory -Force -Path \"{trash_dir}\" | Out-Null; \
-             Move-Item -Force -LiteralPath {} {target} 2>$null",
+             Move-Item -Force -LiteralPath {} {target} 2>$null; \
+             [IO.File]::WriteAllBytes({meta_target}, [Convert]::FromBase64String('{b64}'))",
             powershell_quote(path),
         ))?;
     } else {
@@ -1141,8 +1208,12 @@ pub fn remote_file_soft_delete(host_id: &str, path: &str) -> Result<(), String> 
             "\"{trash_dir}/\"{ts}-{}",
             posix_quote(base)
         );
+        let meta_target = format!(
+            "\"{trash_dir}/\"{ts}-{}",
+            posix_quote(&format!("{base}.meta"))
+        );
         conn.run_ok(&format!(
-            "mkdir -p \"{trash_dir}\" && mv {} {target}",
+            "mkdir -p \"{trash_dir}\" && mv {} {target} && printf '%s' '{b64}' | (base64 -d 2>/dev/null || base64 -D) > {meta_target}",
             posix_quote(path),
         ))?;
     }
@@ -1353,4 +1424,117 @@ fn row_i64(row: &Value, key: &str) -> i64 {
 /// SQL 字符串字面量（单引号转义 + 包裹）。
 fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// 构造远程批量查询文件 mtime（秒）的 shell 脚本，每条输出 `<idx>\t<mtime_sec>`。
+pub fn build_remote_batch_mtime_script(win: bool, file_items: &[(usize, &str)]) -> String {
+    let mut parts = Vec::with_capacity(file_items.len());
+    for &(idx, path) in file_items {
+        if win {
+            let qp = powershell_quote(path);
+            parts.push(format!(
+                "if (Test-Path -LiteralPath {qp}) {{ $i=Get-Item -LiteralPath {qp}; \"{{0}}`t{{1}}\" -f {idx}, [int64]($i.LastWriteTime.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds }} else {{ \"{idx}`t0\" }}"
+            ));
+        } else {
+            let qp = posix_quote(path);
+            parts.push(format!(
+                "mt=$(stat -c '%Y' {qp} 2>/dev/null || stat -f '%m' {qp} 2>/dev/null || echo 0); printf '%d\\t%s\\n' {idx} \"$mt\""
+            ));
+        }
+    }
+    parts.join(if win { "; " } else { "; " })
+}
+
+/// 解析 `build_remote_batch_mtime_script` 的输出（秒 → 毫秒）。
+pub fn parse_remote_batch_mtime_output(out: &str) -> HashMap<usize, u64> {
+    let mut result = HashMap::new();
+    for line in out.lines() {
+        let Some((idx_s, mt_s)) = line.trim().split_once('\t') else {
+            continue;
+        };
+        if let (Ok(idx), Ok(sec)) = (idx_s.trim().parse::<usize>(), mt_s.trim().parse::<u64>()) {
+            result.insert(idx, sec.saturating_mul(1000));
+        }
+    }
+    result
+}
+
+/// 单台远程主机批量查询关注会话的最近活跃时间（毫秒）：
+/// - 文件型会话合并为 1 条 `stat` 脚本
+/// - `opencode` 会话合并为 1 条 `SELECT id, time_updated FROM session WHERE id IN (...)`
+pub fn remote_batch_session_mtime(
+    host_id: &str,
+    items: &[(usize, &str, &str)],
+) -> HashMap<usize, u64> {
+    let mut out = HashMap::new();
+    if items.is_empty() {
+        return out;
+    }
+    let Ok(conn) = connected_client(host_id) else {
+        return out;
+    };
+    let win = is_win(&conn);
+    let mut file_items: Vec<(usize, &str)> = Vec::new();
+    let mut opencode_items: Vec<(usize, String)> = Vec::new();
+    for &(idx, agent, path) in items {
+        if agent == "opencode" {
+            if let Ok(sid) = crate::agents::opencode::session_id_of(path) {
+                opencode_items.push((idx, sid.to_string()));
+            }
+        } else {
+            file_items.push((idx, path));
+        }
+    }
+    if !file_items.is_empty() {
+        let script = build_remote_batch_mtime_script(win, &file_items);
+        if let Ok(raw) = conn.run(&script) {
+            out.extend(parse_remote_batch_mtime_output(&raw));
+        }
+    }
+    if !opencode_items.is_empty() {
+        let in_list: Vec<String> = opencode_items.iter().map(|(_, sid)| sql_str(sid)).collect();
+        let sql = format!(
+            "SELECT id, time_updated FROM session WHERE id IN ({});",
+            in_list.join(", ")
+        );
+        let db_expr = if win {
+            "$env:USERPROFILE\\.local\\share\\opencode\\opencode.db"
+        } else {
+            "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
+        };
+        if let Ok(rows) = conn.sqlite(db_expr, &sql) {
+            let mut by_id: HashMap<String, u64> = HashMap::new();
+            for row in rows {
+                if let Some(id) = row_str(&row, "id") {
+                    let ts = row_i64(&row, "time_updated").max(0) as u64;
+                    by_id.insert(id.to_string(), ts);
+                }
+            }
+            for (idx, sid) in opencode_items {
+                if let Some(&ts) = by_id.get(&sid) {
+                    out.insert(idx, ts);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod batch_mtime_tests {
+    use super::*;
+
+    #[test]
+    fn batch_mtime_script_and_parser_roundtrip() {
+        let posix = build_remote_batch_mtime_script(false, &[(0, "/tmp/a.jsonl"), (2, "/tmp/b'c.jsonl")]);
+        assert!(posix.contains("'/tmp/a.jsonl'"));
+        assert!(posix.contains("'/tmp/b'\\''c.jsonl'"));
+
+        let win = build_remote_batch_mtime_script(true, &[(1, "C:\\a\\b'c.jsonl")]);
+        assert!(win.contains("'C:\\a\\b''c.jsonl'"));
+
+        let parsed = parse_remote_batch_mtime_output("0\t1700000001\n2\t0\ninvalid\n");
+        assert_eq!(parsed.get(&0), Some(&1_700_000_001_000));
+        assert_eq!(parsed.get(&2), Some(&0));
+    }
 }

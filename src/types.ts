@@ -45,6 +45,13 @@ export interface TailscaleScanResult {
   devices: TailscaleDevice[]
 }
 
+/** 关注列表批量查询最近活动时间的请求项。 */
+export interface SessionMtimeItem {
+  agent: Agent
+  path: string
+  host: string | null
+}
+
 /** 文件浏览器（本地 / 远程共用）的一行目录/文件项。`size` 目录为 0。 */
 export interface FileTreeEntry {
   name: string

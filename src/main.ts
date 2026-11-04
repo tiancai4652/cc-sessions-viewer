@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
 import './style.css'
+import './styles/fork.css'
 
 if (navigator.platform.startsWith('Mac')) {
   document.documentElement.classList.add('is-macos')

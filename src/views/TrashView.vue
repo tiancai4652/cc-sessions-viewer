@@ -18,9 +18,12 @@ import {
 } from '../components/icons'
 import {
   filterTrash,
+  isFileTrashItem,
   selectMode,
   selectedTrash,
+  setTrashKind,
   toggleTrashSelected,
+  trashKind,
   trashSearch,
   trashSort,
   exitSelectMode,
@@ -43,6 +46,15 @@ const emit = defineEmits<{
 
 // 搜索 / 项目筛选 / 时间排序后的可见列表 —— 工具栏状态来自 trashToolbar 模块。
 const visibleTrash = computed(() => filterTrash(props.trash))
+const sessionTrashCount = computed(
+  () => props.trash.filter((it) => !isFileTrashItem(it)).length,
+)
+const fileTrashCount = computed(
+  () => props.trash.filter((it) => isFileTrashItem(it)).length,
+)
+const activeCategoryCount = computed(() =>
+  trashKind.value === 'files' ? fileTrashCount.value : sessionTrashCount.value,
+)
 
 // ---------- list-head 的批量选择 UI（原本住在 TrashTopbar，挪过来减少
 // "topbar + list-head 两排 icon-only 按钮重叠" 的扫描负担）。
@@ -66,10 +78,10 @@ function headToggleSelectAll() {
   selectedTrash.value = next
 }
 
-// 批量模式下点整张卡片即勾选；否则打开该会话的只读详情。
+// 批量模式下点整张卡片即勾选；否则对会话打开只读详情（通用文件项无聊天记录可预览）。
 function onCardClick(item: TrashItem) {
   if (selectMode.value) toggleTrashSelected(item.trashFile)
-  else emit('open', item)
+  else if (!isFileTrashItem(item)) emit('open', item)
 }
 
 // 搜索时把标题 / 项目名里命中的关键词切成高亮片段（命中段加 .kw-hit）。
@@ -134,6 +146,30 @@ onUnmounted(() => clearTimeout(scrollIdle))
       <div class="path">{{ t('trash.subtitle') }}</div>
     </div>
     <div class="list-head-actions">
+      <div class="trash-kind-switch" role="tablist">
+        <button
+          type="button"
+          class="trash-kind-btn"
+          :class="{ active: trashKind === 'sessions' }"
+          role="tab"
+          :aria-selected="trashKind === 'sessions'"
+          @click="setTrashKind('sessions')"
+        >
+          <span>{{ t('trash.kindSessions') }}</span>
+          <span class="trash-kind-count">{{ sessionTrashCount }}</span>
+        </button>
+        <button
+          type="button"
+          class="trash-kind-btn"
+          :class="{ active: trashKind === 'files' }"
+          role="tab"
+          :aria-selected="trashKind === 'files'"
+          @click="setTrashKind('files')"
+        >
+          <span>{{ t('trash.kindFiles') }}</span>
+          <span class="trash-kind-count">{{ fileTrashCount }}</span>
+        </button>
+      </div>
       <template v-if="selectMode">
         <span class="ct-search-count">{{
           t('trash.tb.selectedCount', { n: headSelectedCount })
@@ -177,7 +213,7 @@ onUnmounted(() => clearTimeout(scrollIdle))
              与下方 Empty Trash 隔了一层 topbar，两行 icon-only 控件视觉冲突。
              挪到这里后顶栏只剩 项目筛选 + 搜索 一条横线。 -->
         <button
-          v-if="trash.length > 1"
+          v-if="activeCategoryCount > 1"
           class="icon-btn"
           v-tooltip="
             trashSort === 'recent'
@@ -189,7 +225,7 @@ onUnmounted(() => clearTimeout(scrollIdle))
           <IconSort />
         </button>
         <button
-          v-if="trash.length > 1"
+          v-if="activeCategoryCount > 1"
           class="icon-btn"
           v-tooltip="t('trash.tb.select')"
           @click="selectMode = true"
@@ -203,13 +239,13 @@ onUnmounted(() => clearTimeout(scrollIdle))
     </div>
   </div>
   <div v-if="loading" class="loading">{{ t('common.loading') }}</div>
-  <div v-else-if="!trash.length" class="empty">
+  <div v-else-if="!activeCategoryCount" class="empty">
     <div class="big"><IconTrashOpen /></div>
-    <div>{{ t('trash.empty') }}</div>
+    <div>{{ trashKind === 'files' ? t('trash.emptyFiles') : t('trash.empty') }}</div>
   </div>
   <div v-else-if="!visibleTrash.length" class="empty">
     <div class="big"><IconInbox /></div>
-    <div>{{ t('trash.noMatch') }}</div>
+    <div>{{ trashKind === 'files' ? t('trash.noMatchFiles') : t('trash.noMatch') }}</div>
   </div>
   <div
     v-else
@@ -242,7 +278,9 @@ onUnmounted(() => clearTimeout(scrollIdle))
         </span>
         <div class="session-main">
           <div class="session-title">
-            <span class="agent-badge" :class="item.agent">{{ agentLabel(item.agent) }}</span>
+            <span class="agent-badge" :class="item.agent">{{
+              isFileTrashItem(item) ? t('trash.kindFileBadge') : agentLabel(item.agent)
+            }}</span>
             <span><span
               v-for="(seg, i) in titleSegs(item.title)"
               :key="i"

@@ -64,6 +64,12 @@ import {
   toggleWatch,
   type WatchedSession,
 } from './sessionWatch'
+import {
+  resolveCurrentViewingTarget,
+  matchWatchProject,
+  buildWatchSessionMeta,
+  findConflictingGuiChatTabs,
+} from './useWatchOpen'
 import { refreshTurnHookStatus } from './turnHookStatus'
 import {
   acknowledgeDesktopPetTask,
@@ -430,33 +436,8 @@ const chatMsgs = computed<Msg[]>(() => {
   return []
 })
 // 当前正在查看的会话 → 关注列表高亮（需求：跨 host/agent 唯一，与 openWatchSession 判定一致）。
-// 优先级：聚焦 pane 的 TUI tab > view tab（session 只读 / chat GUI）。GUI chat 无来源
-// transcript 时用 sessionId 兜底匹配。
 watchEffect(() => {
-  const hostId = activeHostId.value
-  const tuiTab = currentActiveTab()
-  if (tuiTab && tuiTab.sessionPath && !tuiTab.isShell) {
-    setCurrentViewing({ agent: tuiTab.agent, hostId, path: tuiTab.sessionPath })
-    return
-  }
-  const tab = activeViewTab.value
-  if (tab) {
-    if (tab.type === 'session' && tab.session?.path) {
-      setCurrentViewing({ agent: tab.agent, hostId, path: tab.session.path })
-      return
-    }
-    if (tab.type === 'chat') {
-      if (tab.sourceSession?.path) {
-        setCurrentViewing({ agent: tab.agent, hostId, path: tab.sourceSession.path })
-      } else if (tab.chatSession?.sessionId) {
-        setCurrentViewing({ agent: tab.agent, hostId, path: null, sessionId: tab.chatSession.sessionId })
-      } else {
-        setCurrentViewing(null)
-      }
-      return
-    }
-  }
-  setCurrentViewing(null)
+  setCurrentViewing(resolveCurrentViewingTarget(activeHostId.value, currentActiveTab(), activeViewTab.value))
 })
 
 // 每个项目最近活跃的 TUI tab —— 切项目再切回来时据此恢复 TUI 层。
@@ -2764,18 +2745,9 @@ async function openWatchSession(item: WatchedSession) {
   try {
     const listed = await api.listProjects(item.agent, sessionListOptions())
     projects.value = listed
-    const norm = (s: string) => s.replace(/\\/g, '/').replace(/\/+$/, '')
-    const byKey = projectKey ? listed.find((p) => p.dirName === projectKey) : undefined
-    const byPath = listed.find((p) => norm(p.displayPath) === norm(item.path))
-    const project = byKey ?? byPath
-    if (byKey && !byPath) {
-      // projectKey 已存在但 displayPath 对不上（例如 Claude 编码目录名）→ 用展示路径补全 cwd。
-      projectKey = byKey.dirName
-      cwd = byKey.displayPath
-    } else if (project) {
-      projectKey = project.dirName
-      cwd = project.displayPath
-    }
+    const matched = matchWatchProject(item, listed)
+    projectKey = matched.projectKey
+    cwd = matched.cwd
   } catch {
     // 项目列表暂时不可用也可按原始路径打开；稍后可刷新。
   }
@@ -2785,22 +2757,7 @@ async function openWatchSession(item: WatchedSession) {
   panesProject.value = activeDir.value
   if (!cwd) cwd = activeProject.value?.displayPath ?? ''
 
-  const meta: SessionMeta = {
-    id: item.sessionId ?? '',
-    fileName: shortName(item.path),
-    path: item.path,
-    title: item.title || shortName(item.path),
-    cwd: cwd || undefined,
-    modified: 0,
-    size: 0,
-    messageCount: 0,
-    codexAppListRank: null,
-    codexAppListScanned: 0,
-    codexAppFirstPageSize: 0,
-    codexAppFirstPagePosition: 0,
-    codexInternal: false,
-    codexArchived: false,
-  }
+  const meta = buildWatchSessionMeta(item, cwd)
 
   // 本机关注项语义（2026-09-22 终端优先）：一律 resume 进内嵌终端，不再
   // 「已有 view tab 就聚焦 view」。openOrFocusTui 内部按 sessionPath 去重，同会话已有
@@ -2820,15 +2777,9 @@ async function openWatchSession(item: WatchedSession) {
       await openChat(meta)
       return
     }
-    const leaseHolders = viewTabs.value.filter(
-      (t) =>
-        !!t.chatSession &&
-        (t.chatSession.sessionId === item.sessionId ||
-          t.sourceSession?.path === item.path ||
-          t.session?.path === item.path),
-    )
-    if (leaseHolders.length) {
-      await Promise.all(leaseHolders.map((t) => removeViewTab(t.uiId)))
+    const leaseHolderIds = findConflictingGuiChatTabs(viewTabs.value, item)
+    if (leaseHolderIds.length) {
+      await Promise.all(leaseHolderIds.map((uiId) => removeViewTab(uiId)))
     }
     try {
       await openOrFocusTui({

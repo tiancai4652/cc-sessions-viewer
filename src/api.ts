@@ -230,6 +230,12 @@ export const readSessionPage = (
 export const sessionFileMtime = (agent: Agent, path: string, host: string | null) =>
   invoke<number>('session_file_mtime', { agent, path, host })
 
+/** 批量查询关注列表会话最近活动时间（ms epoch；0 = 未知/不可达）。
+ *  后端按 host 自动聚合并单次 SSH 批量查询，消除多条远程关注项的 N 倍 SSH 进程开销。 */
+export const batchSessionFileMtime = (
+  items: Array<{ agent: Agent; path: string; host: string | null }>,
+) => invoke<number[]>('batch_session_file_mtime', { items })
+
 export const readPiSessionPage = (
   path: string,
   options: {

@@ -136,6 +136,7 @@ export function sessionCanManageFile(agent: Agent, path: string): boolean {
 
 export function agentLabel(agent: Agent, long = false): string {
   const meta = AGENT_META[agent]
+  if (!meta) return String(agent)
   return long ? meta.label : meta.shortLabel
 }
 

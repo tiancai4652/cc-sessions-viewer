@@ -281,11 +281,15 @@ pub fn soft_delete(agent: &str, path: &str, project_label: &str) -> Result<(), S
 }
 
 /// 文件浏览器用：把任意文件 / 目录软删进共享回收站（`~/.claude/.session-viewer-trash/`），
-/// 绝不直接 `rm`。这不是会话删除 —— 元数据标 `storageKind:"file"`，`list_in` 只列 jsonl
-/// 会话，所以普通文件不会污染 App 的会话回收站列表，但保留 `.meta` 供手动恢复：
-/// `mv <回收站项> <originalPath 所在目录>` 即可还原。
+/// 绝不直接 `rm`。元数据标 `agent:"file"`、`storageKind:"file"`，回收站 UI 在「文件」切页
+/// 展示并支持一键还原与永久删除。
 pub fn soft_delete_file(path: &str) -> Result<(), String> {
-    let directory = trash_dir();
+    soft_delete_file_in(&trash_dir(), path)
+}
+
+fn soft_delete_file_in(directory: &Path, path: &str) -> Result<(), String> {
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("Failed to create trash directory: {error}"))?;
     let source = PathBuf::from(path);
     if !source.exists() {
         return Err("File does not exist".to_string());
@@ -297,8 +301,8 @@ pub fn soft_delete_file(path: &str) -> Result<(), String> {
         return Err("Refusing to delete a symlink".to_string());
     }
     // 防呆：不让用户把回收站目录本身 / 其父级再删进自己。
-    let trash_canon = fs::canonicalize(&directory).unwrap_or(directory.clone());
-    let source_canon = fs::canonicalize(&source).unwrap_or(source.clone());
+    let trash_canon = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let source_canon = fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
     if source_canon.starts_with(&trash_canon) {
         return Err("Path is inside the trash directory".to_string());
     }
@@ -308,7 +312,11 @@ pub fn soft_delete_file(path: &str) -> Result<(), String> {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "item".to_string());
-    let trash_name = unique_trash_name(&directory, &base);
+    let parent_label = source
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let trash_name = unique_trash_name(directory, &base);
     let destination = directory.join(&trash_name);
     let meta_path = directory.join(format!("{trash_name}.meta"));
     let meta = serde_json::json!({
@@ -316,9 +324,8 @@ pub fn soft_delete_file(path: &str) -> Result<(), String> {
         "originalPath": source.to_string_lossy(),
         "originalRootPath": source.to_string_lossy(),
         "entryRelativePath": "",
-        // 统一标 file（含目录）：让 list_in 按「非 jsonl」跳过，不污染会话回收站列表。
         "storageKind": "file",
-        "projectLabel": "",
+        "projectLabel": parent_label,
         "deletedAt": now_millis(),
         "isDirectory": is_directory,
     });
@@ -400,33 +407,58 @@ fn list_in(directory: &Path) -> Result<Vec<TrashItem>, String> {
             continue;
         }
         let meta = read_meta(&meta_path);
-        let kind = storage_kind_from_meta(&meta, &data_path);
-        if kind == SessionStorageKind::File && !is_jsonl(&data_path) {
-            continue;
-        }
-        if kind == SessionStorageKind::Directory && !data_path.is_dir() {
-            continue;
-        }
         let agent = meta
             .get("agent")
             .and_then(Value::as_str)
             .unwrap_or("claude")
             .to_string();
+        let is_generic_file = agent == "file";
+        let kind = storage_kind_from_meta(&meta, &data_path);
+        if !is_generic_file {
+            if kind == SessionStorageKind::File && !is_jsonl(&data_path) {
+                continue;
+            }
+            if kind == SessionStorageKind::Directory && !data_path.is_dir() {
+                continue;
+            }
+        } else if !data_path.exists() {
+            continue;
+        }
         let original_path = meta
             .get("originalPath")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let project_label = meta
+        let raw_project_label = meta
             .get("projectLabel")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let project_label = if is_generic_file && raw_project_label.is_empty() {
+            original_path
+                .rsplit_once(['/', '\\'])
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default()
+        } else {
+            raw_project_label.to_string()
+        };
         let deleted_at = meta.get("deletedAt").and_then(Value::as_u64).unwrap_or(0);
-        let entry_path = trashed_entry_path(&data_path, &meta, kind)?;
-        let title = agents::source(&agent)
-            .map(|source| source.trash_title(&entry_path))
-            .unwrap_or_default();
+        let entry_path = if is_generic_file {
+            data_path.clone()
+        } else {
+            trashed_entry_path(&data_path, &meta, kind)?
+        };
+        let title = if is_generic_file {
+            original_path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| trash_file.clone())
+        } else {
+            agents::source(&agent)
+                .map(|source| source.trash_title(&entry_path))
+                .unwrap_or_default()
+        };
         output.push(TrashItem {
             trash_file,
             agent,
@@ -484,6 +516,38 @@ fn restore_in(directory: &Path, trash_file: &str) -> Result<(), String> {
         .unwrap_or(original_path);
     let entry_path = PathBuf::from(original_path);
     let root_path = PathBuf::from(original_root);
+    if agent == "file" {
+        if !root_path.is_absolute() {
+            return Err("Restore target must be an absolute path".to_string());
+        }
+        if !source_path.exists() {
+            return Err("Trash item is missing its file data".to_string());
+        }
+        if root_path.exists() {
+            return Err(format!(
+                "Restore destination already exists: {}",
+                root_path.display()
+            ));
+        }
+        if let Some(parent) = root_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Failed to create restore directory: {error}"))?;
+        }
+        let actual_kind = if source_path.is_dir()
+            || meta
+                .get("isDirectory")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            SessionStorageKind::Directory
+        } else {
+            SessionStorageKind::File
+        };
+        move_storage(&source_path, &root_path, actual_kind)
+            .map_err(|error| format!("Failed to restore file: {error}"))?;
+        let _ = fs::remove_file(&meta_path);
+        return Ok(());
+    }
     let source = agents::source(agent)?;
     source.validate_restore_target(&entry_path, &root_path, kind)?;
     let trashed_entry = trashed_entry_path(&source_path, &meta, kind)?;
@@ -549,7 +613,11 @@ fn permanent_delete_in(directory: &Path, trash_file: &str) -> Result<(), String>
         }
     }
     let meta = read_meta(&meta_path);
-    let kind = storage_kind_from_meta(&meta, &data_path);
+    let kind = if data_path.is_dir() {
+        SessionStorageKind::Directory
+    } else {
+        storage_kind_from_meta(&meta, &data_path)
+    };
     remove_storage(&data_path, kind)?;
     let _ = fs::remove_file(meta_path);
     Ok(())
@@ -826,6 +894,39 @@ mod tests {
         permanent_delete_in(&root, "123-session").unwrap();
         assert!(!item.exists());
         assert!(!root.join("123-session.meta").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn generic_file_and_folder_soft_delete_list_restore_and_permanent_delete() {
+        let root = scratch("generic-file");
+        let trash = root.join("trash");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let file_path = workspace.join("notes.md");
+        fs::write(&file_path, "# hello\n").unwrap();
+        soft_delete_file_in(&trash, file_path.to_str().unwrap()).unwrap();
+        assert!(!file_path.exists());
+
+        let folder_path = workspace.join("docs-dir");
+        fs::create_dir_all(&folder_path).unwrap();
+        fs::write(folder_path.join("a.txt"), "inside").unwrap();
+        soft_delete_file_in(&trash, folder_path.to_str().unwrap()).unwrap();
+        assert!(!folder_path.exists());
+
+        let listed = list_in(&trash).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|i| i.agent == "file"));
+
+        let notes_item = listed.iter().find(|i| i.title == "notes.md").unwrap();
+        restore_in(&trash, &notes_item.trash_file).unwrap();
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), "# hello\n");
+
+        let dir_item = listed.iter().find(|i| i.title == "docs-dir").unwrap();
+        permanent_delete_in(&trash, &dir_item.trash_file).unwrap();
+        assert!(list_in(&trash).unwrap().is_empty());
+
         let _ = fs::remove_dir_all(root);
     }
 }

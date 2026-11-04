@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { Agent } from './types'
 import { activeHostId } from './hostState'
 import { chatSessions, type ChatSession } from './chatSessions'
-import { sessionFileMtime } from './api'
+import { batchSessionFileMtime } from './api'
 import {
   normalizeSessionPath,
   sessionPathsEqual,
@@ -412,18 +412,17 @@ async function pollWatchFileActivity() {
   if (polling || !watchedSessions.value.length) return
   polling = true
   try {
-    const results = await Promise.all(
-      watchedSessions.value.map(async (item) => {
-        try {
-          // 按关注项自己的 host 查询（可以不是当前激活主机）。
-          const mtime = await sessionFileMtime(item.agent, item.path, item.hostId)
-          return { id: item.id, mtime }
-        } catch {
-          return { id: item.id, mtime: 0 }
-        }
-      }),
-    )
-    for (const { id, mtime } of results) applyWatchFileActivity(id, mtime)
+    const snapshot = [...watchedSessions.value]
+    const mtimes = await batchSessionFileMtime(
+      snapshot.map((item) => ({
+        agent: item.agent,
+        path: item.path,
+        host: item.hostId,
+      })),
+    ).catch(() => snapshot.map(() => 0))
+    for (let i = 0; i < snapshot.length; i++) {
+      applyWatchFileActivity(snapshot[i].id, mtimes[i] ?? 0)
+    }
   } finally {
     polling = false
   }
